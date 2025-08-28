@@ -1,11 +1,27 @@
 #pragma once
 
+#ifdef USE_ROS_1
+#include <ros/ros.h>
+using NodeHandlePtr = ros::NodeHandle *;
+#else
 #include <rclcpp/rclcpp.hpp>
+using NodeHandlePtr = rclcpp::Node::SharedPtr;
+#endif
+
 #include <eigen3/Eigen/Dense>
 #include <fstream>
 #include <filesystem>
+#ifdef USE_ROS_1
+#include <geometry_msgs/PoseStamped.h>
+#include <geometry_msgs/Point32.h>
+using MsgPoint32 = geometry_msgs::Point32;
+using MsgPoseStamped = geometry_msgs::PoseStamped;
+#else
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/point32.hpp>
+using MsgPoint32 = geometry_msgs::msg::Point32;
+using MsgPoseStamped = geometry_msgs::msg::PoseStamped;
+#endif
 #include <omp.h>
 
 #include "utils/eigen_utils.hpp"
@@ -42,7 +58,7 @@ namespace ouster_ros {
     struct EIGEN_ALIGN16 Point {
         PCL_ADD_POINT4D;
         float intensity;
-        uint32_t t;
+        std::uint32_t t;
         EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     }EIGEN_ALIGN16;
 }  
@@ -59,7 +75,7 @@ namespace hesai_ros {
   struct EIGEN_ALIGN16 Point {
     PCL_ADD_POINT4D;
     float intensity;
-    uint16_t ring;
+    std::uint16_t ring;
     double timestamp;
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   };
@@ -69,7 +85,7 @@ POINT_CLOUD_REGISTER_POINT_STRUCT(hesai_ros::Point,
     (float, y, y)
     (float, z, z)
     (float, intensity, intensity)
-    (uint16_t, ring, ring)
+    (std::uint16_t, ring, ring)
     (double, timestamp, timestamp)
 )
 
@@ -77,8 +93,8 @@ namespace livox_mid360_boxi {
     struct EIGEN_ALIGN16 Point {
       PCL_ADD_POINT4D;
       float intensity;
-      uint8_t tag;
-      uint8_t line;
+      std::uint8_t tag;
+      std::uint8_t line;
       double timestamp;
       EIGEN_MAKE_ALIGNED_OPERATOR_NEW
     };
@@ -88,8 +104,8 @@ namespace livox_mid360_boxi {
       (float, y, y)
       (float, z, z)
       (float, intensity, intensity)
-      (uint8_t, tag, tag)
-      (uint8_t, line, line)
+      (std::uint8_t, tag, tag)
+      (std::uint8_t, line, line)
       (double, timestamp, timestamp)
   )
   
@@ -97,31 +113,41 @@ class CommonUtils
 {
 public:
     template <typename T>
-    static T readParam(rclcpp::Node::SharedPtr &n, std::string name)
+    static T readParam(NodeHandlePtr &n, std::string name)
     {
         T ans;
+#ifdef USE_ROS_2
         if (!n->has_parameter(name)) {
             n->declare_parameter<T>(name);
         }        
         if (!n->get_parameter(name, ans)) {
             RCLCPP_FATAL_STREAM(n->get_logger(), "Failed to load " << name);
+#else
+        if ( ! n->getParam(name, ans) )
+        {
+            ROS_ERROR_STREAM("Failed to load " << name);
+#endif
             exit(1);
         }
         return ans;
     }
 
     template <typename T>
-    static T readParam(rclcpp::Node::SharedPtr &n, std::string name, const T& alternative)
+    static T readParam(NodeHandlePtr &n, std::string name, const T& alternative)
     {
         T ans;
+#ifdef USE_ROS_2
         if (!n->has_parameter(name)) {
             n->declare_parameter<T>(name, alternative);
         }
         n->get_parameter_or(name, ans, alternative);
+#else
+        n->param<T>(name, ans, alternative);
+#endif
         return ans;
     }
     
-    static Eigen::Vector3d readVector3d(rclcpp::Node::SharedPtr &n, const std::string& name)
+    static Eigen::Vector3d readVector3d(NodeHandlePtr &n, const std::string& name)
     {
         std::vector<double> v = CommonUtils::readParam<std::vector<double>>(n, name);
         return Eigen::Vector3d(v[0], v[1], v[2]);
@@ -188,11 +214,22 @@ public:
 
     static bool time_list(pcl::PointXYZINormal &x, pcl::PointXYZINormal &y) {return (x.intensity < y.intensity);};
 
-    static geometry_msgs::msg::PoseStamped pose2msg(const int64_t t, const Eigen::Vector3d& pos,
+    static MsgPoseStamped pose2msg(const int64_t t, const Eigen::Vector3d& pos,
                                               const Eigen::Quaterniond& orient)
     {
+
+        MsgPoseStamped msg;
+#ifdef USE_ROS_2
         geometry_msgs::msg::PoseStamped msg;
         msg.header.stamp = rclcpp::Time(t);
+#endif
+#ifdef USE_ROS_1
+        //const int64_t secs = t / 1e9;
+        //msg.header.stamp = ros::Time( secs, (t - secs*1e9));
+        const int64_t t_sec = t / 1e9;
+        const int64_t t_nsec = t - t_sec * 1e9;
+        msg.header.stamp = ros::Time(t_sec,t_nsec);
+#endif
         msg.pose.position.x = pos.x();
         msg.pose.position.y = pos.y();
         msg.pose.position.z = pos.z();
@@ -203,9 +240,9 @@ public:
         return msg;
     }    
 
-    static geometry_msgs::msg::Point32 getPointMsg(const Eigen::Vector3d& p)
+    static MsgPoint32 getPointMsg(const Eigen::Vector3d& p)
     {
-        geometry_msgs::msg::Point32 p_msg;
+        MsgPoint32 p_msg;
         p_msg.x = p.x();
         p_msg.y = p.y();
         p_msg.z = p.z();
@@ -256,17 +293,23 @@ struct LidarConfig {
 
     LidarConfig() = default;
 
-    LidarConfig(rclcpp::Node::SharedPtr& nh, const std::string& prefix) {
+    LidarConfig(NodeHandlePtr& nh, const std::string& prefix) {
         std::cout << "Creating LidarConfig with prefix: \"" << prefix << "\"" << std::endl;
         topic = CommonUtils::readParam<std::string>(nh, prefix + "topic_lidar");
         type = CommonUtils::readParam<std::string>(nh, prefix + "lidar_type");
         scan_line = CommonUtils::readParam<int>(nh, prefix + "scan_line");
         blind = CommonUtils::readParam<float>(nh, prefix + "blind", 0.5f);
         std::vector<double> q_lb_v = CommonUtils::readParam<std::vector<double>>(nh, prefix + "q_lb");
-        q_lb = Eigen::Quaterniond(q_lb_v.at(0), q_lb_v.at(1), q_lb_v.at(2), q_lb_v.at(3));
+        q_lb = Eigen::Quaterniond(q_lb_v.at(0), q_lb_v.at(1), q_lb_v.at(2), q_lb_v.at(3)).normalized();
+        std::cout << "R_lb: " << q_lb.toRotationMatrix() << std::endl;
+        std::cout << "R_bl: " << q_lb.conjugate().toRotationMatrix() << std::endl;
         t_lb = CommonUtils::readVector3d(nh, prefix + "t_lb");
         q_bl = q_lb.inverse();
+        std::cout << "q_lb: " << q_lb.coeffs().transpose() << std::endl;
+        std::cout << "q_bl: " << q_bl.coeffs().transpose() << std::endl;
         t_bl = q_lb.inverse() * (- t_lb);
+        std::cout << "t_lb: " << t_lb.transpose() << std::endl;
+        std::cout << "t_bl: " << t_bl.transpose() << std::endl;
         w_pt = CommonUtils::readParam<double>(nh, prefix + "w_pt");
     }
 };

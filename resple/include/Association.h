@@ -2,9 +2,9 @@
 
 #include <eigen3/Eigen/Geometry>
 #include <eigen3/Eigen/Dense>
+#include "ikd-Tree/ikd_Tree.h"
 #include "utils/common_utils.h"
 #include "SplineState.h"
-#include "ikd-Tree/ikd_Tree.h"
 
 class Association
 {
@@ -22,7 +22,7 @@ public:
         po.y = p_global(1);
         po.z = p_global(2);
         po.curvature = pi.curvature;
-    }     
+    }
 
     static void findCorresp(int& effect_num_k, const SplineState* spline, KD_TREE<pcl::PointXYZINormal>* ikdtree, Eigen::aligned_deque<PointData>& pt_meas)
     {

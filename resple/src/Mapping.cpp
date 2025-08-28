@@ -6,8 +6,11 @@
 #include <iostream>
 #include <queue>
 #include <string>
+
+#ifdef USE_ROS_2
 #include <sensor_msgs/msg/point_cloud.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <std_msgs/msg/int64.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -21,7 +24,28 @@
 #include "livox_interfaces/msg/custom_msg.hpp"
 #include "estimate_msgs/msg/calib.hpp"
 #include "estimate_msgs/msg/estimate.hpp"
+#else
+#include <sensor_msgs/PointCloud.h>
+#include <sensor_msgs/PointCloud2.h>
+#include <sensor_msgs/Imu.h>
+#include <nav_msgs/Path.h>
+#include <std_msgs/Int64.h>
+#include <nav_msgs/Odometry.h>
+#include <geometry_msgs/TransformStamped.h>
+#include <geometry_msgs/PointStamped.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <ros/ros.h>
+#include <std_srvs/Empty.h>
+#include "livox_ros_driver/CustomMsg.h"
+#include "livox_ros_driver2/CustomMsg.h"
+#include "livox_interfaces/CustomMsg.h"
+#include "estimate_msgs/Calib.h"
+#include "estimate_msgs/Estimate.h"
+#endif
+
 #include "SplineState.h"
+
+#include "FwdDec.hpp"
 
 template<typename PointType>
 class MappingBase
@@ -30,20 +54,24 @@ class MappingBase
 
     std::mutex mtx;    
     LidarConfig lidar;
-    MappingBase(rclcpp::Node::SharedPtr &nh, const LidarConfig& lidar_config) : lidar(lidar_config)
+    MappingBase(NodeHandlePtr &nh, const LidarConfig& lidar_config) : lidar(lidar_config)
     {
-        pub_global_map = nh->create_publisher<sensor_msgs::msg::PointCloud2>("global_map", 2);
+#ifdef USE_ROS_2
+        pub_global_map = nh->create_publisher<MsgPointCloud2>("global_map", 2);
+#else
+        pub_global_map = std::make_shared<ros::Publisher>(nh->advertise<MsgPointCloud2>("global_map", 2));
+#endif
         ds_filter_each_scan.setLeafSize(0.2, 0.2, 0.2);
         pc_last.reset(new typename pcl::PointCloud<PointType>());
         pc_last_ds.reset(new typename pcl::PointCloud<PointType>());
-        pc.reset(new typename pcl::PointCloud<PointType>());   
+        pc.reset(new typename pcl::PointCloud<PointType>());
     }
 
     void processScan(SplineState* spl, const int64_t spl_window_st_ns)
     {
         int64_t t_end_ns = 0;
-        rclcpp::Rate rate(20);
-        while (!pc_L_buff.empty()) {
+        RosRate rate(20);
+        while (!pc_L_buff.empty() && ros_ok()) {
             t_end_ns = pc_L_buff.front().header.stamp + int64_t (pc_L_buff.front().points.back().intensity * float(1e6));
             mtx.lock();
             if (t_end_ns < spl->minTimeNs()) {
@@ -63,16 +91,16 @@ class MappingBase
     }
 
     void publishMap(const typename pcl::PointCloud<PointType>::Ptr& pcs,
-                         const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr& publisher) const
+                         const RosPublisherSharedPtr<MsgPointCloud2> & publisher) const
     {
-        sensor_msgs::msg::PointCloud2 msgs;
+        MsgPointCloud2 msgs;
         pcl::toROSMsg(*pcs, msgs);
         msgs.header.frame_id = odom_id;
         publisher->publish(msgs);
     }
 
   private:
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_global_map;
+    RosPublisherSharedPtr<MsgPointCloud2> pub_global_map;
 
     PointType transformPoint(int64_t time_ns, const SplineState* spl, const PointType& pt_in) const
     {     
@@ -95,7 +123,7 @@ class MappingBase
     void transformCloud(const typename pcl::PointCloud<PointType>& pc_in, SplineState* spl,
                        typename pcl::PointCloud<PointType>::Ptr pc_out) const
     {
-        int64_t time_begin = rclcpp::Time(pc_in.header.stamp).nanoseconds();
+        int64_t time_begin = pc_in.header.stamp;
         pc->clear();
         pc_out->points.resize(pc_in.size());
         for (size_t i = 0; i < pc_in.size(); i++) {
@@ -105,7 +133,7 @@ class MappingBase
                 pc_out->points[i] = transformPoint(t_ns, spl, pt);
             }
         }
-    }    
+    }
 
   protected:
     Eigen::aligned_deque<typename pcl::PointCloud<PointType>> pc_L_buff;
@@ -122,16 +150,22 @@ class MappingBase
 class OusterBuff : public MappingBase<pcl::PointXYZINormal>
 {
   public:
-  OusterBuff(rclcpp::Node::SharedPtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
+  OusterBuff(NodeHandlePtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
     {
-        pc_subscription_ouster = nh->create_subscription<sensor_msgs::msg::PointCloud2>(
-            this->lidar.topic, 100, std::bind(&OusterBuff::ousterLidarCallback, this, std::placeholders::_1));         
+#ifdef USE_ROS_2
+        pc_subscription_ouster = nh->create_subscription<MsgPointCloud2>(
+                    this->lidar.topic, 100, std::bind(&OusterBuff::ousterLidarCallback, this, std::placeholders::_1));
+#else
+        pc_subscription_ouster = std::make_shared<ros::Subscriber>(nh->subscribe<MsgPointCloud2>(
+                    this->lidar.topic, 100, std::bind(&OusterBuff::ousterLidarCallback, this, std::placeholders::_1)));
+#endif
         double lidar_time_offset = CommonUtils::readParam<double>(nh, "lidar_time_offset", 0.0);
         time_offset = 1e9*lidar_time_offset;        
     }
 
-    void ousterLidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr ouster_msg_in)
+    void ousterLidarCallback(const MsgPointCloud2ConstPtr ouster_msg_in)
     {
+        //ROS_INFO_STREAM("new scan: " << ouster_msg_in->header.stamp );
         this->pc_last->clear();
         pcl::PointCloud<ouster_ros::Point>::Ptr pc_last_ouster(new pcl::PointCloud<ouster_ros::Point>());
         pcl::fromROSMsg(*ouster_msg_in, *pc_last_ouster);
@@ -151,7 +185,7 @@ class OusterBuff : public MappingBase<pcl::PointXYZINormal>
             }
         }
         this->pc_last->header.frame_id = this->frame_id;
-        this->pc_last->header.stamp = rclcpp::Time(ouster_msg_in->header.stamp).nanoseconds() - time_offset;
+        this->pc_last->header.stamp = toRosTimeNs(ouster_msg_in->header.stamp) - time_offset;
         std::vector<int> indices;
         pcl::removeNaNFromPointCloud(*this->pc_last, *this->pc_last, indices);
         if (this->pc_last->points.empty()) return;
@@ -159,27 +193,33 @@ class OusterBuff : public MappingBase<pcl::PointXYZINormal>
         this->pc_last_ds->clear();
         ds_filter_each_scan.filter(*this->pc_last_ds);
         pc_last_ds->header.frame_id = this->frame_id;
-        pc_last_ds->header.stamp = rclcpp::Time(ouster_msg_in->header.stamp).nanoseconds() - time_offset;
+        pc_last_ds->header.stamp = toRosTimeNs(ouster_msg_in->header.stamp) - time_offset;
         mtx.lock();
         this->pc_L_buff.push_back(*pc_last_ds);
         mtx.unlock();
+        //ROS_INFO_STREAM("pushed scan.");
     }
 
   private:
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pc_subscription_ouster;
+    RosSubscriberSharedPtr<MsgPointCloud2> pc_subscription_ouster;
     int64_t time_offset = 0;
 };
 
 class Mid70AviaBuff : public MappingBase<pcl::PointXYZINormal>
 {
   public:
-  Mid70AviaBuff(rclcpp::Node::SharedPtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
+  Mid70AviaBuff(NodeHandlePtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
     {
-        pc_subscription_livox = nh->create_subscription<livox_ros_driver::msg::CustomMsg>(
+#ifdef USE_ROS_2
+        pc_subscription_livox = nh->create_subscription<MsgLivoxCustomMsg>(
             this->lidar.topic, 100, std::bind(&Mid70AviaBuff::livoxLidarCallback, this, std::placeholders::_1));
+#else
+        pc_subscription_livox = std::make_shared<ros::Subscriber>(nh->subscribe<MsgLivoxCustomMsg>(
+            this->lidar.topic, 100, std::bind(&Mid70AviaBuff::livoxLidarCallback, this, std::placeholders::_1)));
+#endif
     }
 
-    void livoxLidarCallback(const livox_ros_driver::msg::CustomMsg::SharedPtr livox_msg_in)
+    void livoxLidarCallback(const MsgLivoxCustomMsgConstPtr livox_msg_in)
     {
         this->pc_last->clear();
         int plsize = livox_msg_in->point_num;
@@ -197,7 +237,7 @@ class Mid70AviaBuff : public MappingBase<pcl::PointXYZINormal>
             }
         }
         this->pc_last->header.frame_id = this->frame_id;
-        this->pc_last->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        this->pc_last->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         std::vector<int> indices;
         pcl::removeNaNFromPointCloud(*this->pc_last, *this->pc_last, indices);
         if (this->pc_last->points.empty()) return;
@@ -205,26 +245,31 @@ class Mid70AviaBuff : public MappingBase<pcl::PointXYZINormal>
         this->pc_last_ds->clear();
         ds_filter_each_scan.filter(*this->pc_last_ds);
         pc_last_ds->header.frame_id = this->frame_id;
-        pc_last_ds->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        pc_last_ds->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         mtx.lock();
         this->pc_L_buff.push_back(*pc_last_ds);
         mtx.unlock();
     }
 
   private:
-    rclcpp::Subscription<livox_ros_driver::msg::CustomMsg>::SharedPtr pc_subscription_livox;
+    RosSubscriberSharedPtr<MsgLivoxCustomMsg> pc_subscription_livox;
 };
 
 class HAP360Buff : public MappingBase<pcl::PointXYZINormal>
 {
 public:
-    HAP360Buff(rclcpp::Node::SharedPtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
+    HAP360Buff(NodeHandlePtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
     {
-        pc_subscription_livox = nh->create_subscription<livox_ros_driver2::msg::CustomMsg>(
+#ifdef USE_ROS_2
+        pc_subscription_livox = nh->create_subscription<MsgLivox2CustomMsg>(
             this->lidar.topic, 100, std::bind(&HAP360Buff::livoxLidarCallback, this, std::placeholders::_1));
+#else
+        pc_subscription_livox = std::make_shared<ros::Subscriber>(nh->subscribe<MsgLivox2CustomMsg>(
+            this->lidar.topic, 100, std::bind(&HAP360Buff::livoxLidarCallback, this, std::placeholders::_1)));
+#endif
     }
 
-    void livoxLidarCallback(livox_ros_driver2::msg::CustomMsg::SharedPtr livox_msg_in)
+    void livoxLidarCallback(const MsgLivox2CustomMsgConstPtr livox_msg_in)
     {
         this->pc_last->clear();
         int plsize = livox_msg_in->point_num;
@@ -242,7 +287,7 @@ public:
             }
         }
         this->pc_last->header.frame_id = this->frame_id;
-        this->pc_last->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        this->pc_last->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         std::vector<int> indices;
         pcl::removeNaNFromPointCloud(*this->pc_last, *this->pc_last, indices);
         if (this->pc_last->points.empty()) return;
@@ -250,26 +295,31 @@ public:
         this->pc_last_ds->clear();
         ds_filter_each_scan.filter(*this->pc_last_ds);
         pc_last_ds->header.frame_id = this->frame_id;
-        pc_last_ds->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        pc_last_ds->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         mtx.lock();
         this->pc_L_buff.push_back(*pc_last_ds);
         mtx.unlock();
     }
 
   private:
-    rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr pc_subscription_livox;
+    RosSubscriberSharedPtr<MsgLivox2CustomMsg> pc_subscription_livox;
 };
 
 class AviaRespleBuff : public MappingBase<pcl::PointXYZINormal>
 {
 public:
-    AviaRespleBuff(rclcpp::Node::SharedPtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
+    AviaRespleBuff(NodeHandlePtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
     {
-        pc_subscription_livox = nh->create_subscription<livox_interfaces::msg::CustomMsg>(
+#ifdef USE_ROS_2
+        pc_subscription_livox = nh->create_subscription<MsgInterfacesCustomMsg>(
             this->lidar.topic, 100, std::bind(&AviaRespleBuff::livoxLidarCallback, this, std::placeholders::_1));
+#else
+        pc_subscription_livox = std::make_shared<ros::Subscriber>(nh->subscribe<MsgInterfacesCustomMsg>(
+            this->lidar.topic, 100, std::bind(&AviaRespleBuff::livoxLidarCallback, this, std::placeholders::_1)));
+#endif
     }
 
-    void livoxLidarCallback(livox_interfaces::msg::CustomMsg::SharedPtr livox_msg_in)
+    void livoxLidarCallback(const MsgInterfacesCustomMsgConstPtr livox_msg_in)
     {
         this->pc_last->clear();
         int plsize = livox_msg_in->point_num;
@@ -287,7 +337,7 @@ public:
             }
         }
         this->pc_last->header.frame_id = this->frame_id;
-        this->pc_last->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        this->pc_last->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         std::vector<int> indices;
         pcl::removeNaNFromPointCloud(*this->pc_last, *this->pc_last, indices);
         if (this->pc_last->points.empty()) return;
@@ -295,26 +345,31 @@ public:
         this->pc_last_ds->clear();
         ds_filter_each_scan.filter(*this->pc_last_ds);
         pc_last_ds->header.frame_id = this->frame_id;
-        pc_last_ds->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        pc_last_ds->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         mtx.lock();
         this->pc_L_buff.push_back(*pc_last_ds);
         mtx.unlock();
     }
 
   private:
-    rclcpp::Subscription<livox_interfaces::msg::CustomMsg>::SharedPtr pc_subscription_livox;
+    RosSubscriberSharedPtr<MsgInterfacesCustomMsg> pc_subscription_livox;
 };
 
 class HesaiBuff : public MappingBase<pcl::PointXYZINormal>
 {
   public:
-  HesaiBuff(rclcpp::Node::SharedPtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
+  HesaiBuff(NodeHandlePtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
     {
-        pc_subscription_hesai = nh->create_subscription<sensor_msgs::msg::PointCloud2>(
+#ifdef USE_ROS_2
+        pc_subscription_hesai = nh->create_subscription<MsgPointCloud2>(
             this->lidar.topic, 100, std::bind(&HesaiBuff::hesaiLidarCallback, this, std::placeholders::_1));
+#else
+        pc_subscription_hesai = std::make_shared<ros::Subscriber>(nh->subscribe<MsgPointCloud2>(
+            this->lidar.topic, 100, std::bind(&HesaiBuff::hesaiLidarCallback, this, std::placeholders::_1)));
+#endif
     }
 
-    void hesaiLidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr hesai_msg_in)
+    void hesaiLidarCallback(const MsgPointCloud2ConstPtr hesai_msg_in)
     {
         this->pc_last->clear();
         pcl::PointCloud<hesai_ros::Point>::Ptr pc_last_hesai(new pcl::PointCloud<hesai_ros::Point>());
@@ -322,7 +377,7 @@ class HesaiBuff : public MappingBase<pcl::PointXYZINormal>
         size_t plsize = pc_last_hesai->size();
         if (plsize == 0) return;
         this->pc_last->reserve(plsize);
-        rclcpp::Time timestamp_begin = rclcpp::Time(hesai_msg_in->header.stamp);
+        RosTime timestamp_begin = RosTimeFromNs(hesai_msg_in->header.stamp);
         pcl::PointXYZINormal pt;
         for (uint i = 0; i < plsize; i++) {
             pt.x = pc_last_hesai->points[i].x;
@@ -330,9 +385,12 @@ class HesaiBuff : public MappingBase<pcl::PointXYZINormal>
             pt.z = pc_last_hesai->points[i].z;
             double timestamp_s;
             double timestamp_ns = std::modf(pc_last_hesai->points[i].timestamp, &timestamp_s);
-            rclcpp::Time timestamp_ros(static_cast<int32_t>(timestamp_s), static_cast<int32_t>(timestamp_ns * 1.0e9),
-                rcl_clock_type_t::RCL_ROS_TIME);
-            pt.intensity = (timestamp_ros - timestamp_begin).seconds() * 1.0e3; 
+            RosTime timestamp_ros(static_cast<int32_t>(timestamp_s), static_cast<int32_t>(timestamp_ns * 1.0e9)
+                      #ifdef USE_ROS_2
+                                  ,rcl_clock_type_t::RCL_ROS_TIME
+                      #endif
+                                  );
+            pt.intensity = toRosTimeSec(timestamp_ros - timestamp_begin) * 1.0e3;
             pt.curvature = pc_last_hesai->points[i].intensity;
 
             if (pt.intensity >= 0) {
@@ -340,7 +398,7 @@ class HesaiBuff : public MappingBase<pcl::PointXYZINormal>
             }
         }
         this->pc_last->header.frame_id = this->frame_id;
-        this->pc_last->header.stamp = rclcpp::Time(hesai_msg_in->header.stamp).nanoseconds();
+        this->pc_last->header.stamp = toRosTimeNs(hesai_msg_in->header.stamp);
         std::vector<int> indices;
         pcl::removeNaNFromPointCloud(*this->pc_last, *this->pc_last, indices);
         if (this->pc_last->points.empty()) return;
@@ -348,26 +406,31 @@ class HesaiBuff : public MappingBase<pcl::PointXYZINormal>
         this->pc_last_ds->clear();
         ds_filter_each_scan.filter(*this->pc_last_ds);
         pc_last_ds->header.frame_id = this->frame_id;
-        pc_last_ds->header.stamp = rclcpp::Time(hesai_msg_in->header.stamp).nanoseconds();
+        pc_last_ds->header.stamp = toRosTimeNs(hesai_msg_in->header.stamp);
         mtx.lock();
         this->pc_L_buff.push_back(*pc_last_ds);
         mtx.unlock();
     }
 
   private:
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pc_subscription_hesai;
+    RosSubscriberSharedPtr<MsgPointCloud2> pc_subscription_hesai;
 };
 
 class Mid360BoxiBuff : public MappingBase<pcl::PointXYZINormal>
 {
   public:
-  Mid360BoxiBuff(rclcpp::Node::SharedPtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
+  Mid360BoxiBuff(NodeHandlePtr &nh, const LidarConfig& lidar_config) : MappingBase<pcl::PointXYZINormal>(nh, lidar_config)
     {
-        pc_subscription_mid360 = nh->create_subscription<sensor_msgs::msg::PointCloud2>(
+#ifdef USE_ROS_2
+        pc_subscription_mid360 = nh->create_subscription<MsgPointCloud2>(
             this->lidar.topic, 100, std::bind(&Mid360BoxiBuff::mid360BoxiCallback, this, std::placeholders::_1));
+#else
+        pc_subscription_mid360 = std::make_shared<ros::Subscriber>(nh->subscribe<MsgPointCloud2>(
+            this->lidar.topic, 100, std::bind(&Mid360BoxiBuff::mid360BoxiCallback, this, std::placeholders::_1)));
+#endif
     }
 
-    void mid360BoxiCallback(const sensor_msgs::msg::PointCloud2::SharedPtr livox_msg_in)
+    void mid360BoxiCallback(const MsgPointCloud2ConstPtr livox_msg_in)
     {
         this->pc_last->clear();
         pcl::PointCloud<livox_mid360_boxi::Point>::Ptr pc_last_livox(new pcl::PointCloud<livox_mid360_boxi::Point>());
@@ -375,15 +438,18 @@ class Mid360BoxiBuff : public MappingBase<pcl::PointXYZINormal>
         size_t plsize = pc_last_livox->size();
         if (plsize == 0) return;
         this->pc_last->reserve(plsize);
-        rclcpp::Time timestamp_begin = rclcpp::Time(livox_msg_in->header.stamp);
+        RosTime timestamp_begin = RosTimeFromNs(livox_msg_in->header.stamp);
         pcl::PointXYZINormal pt;
         for (uint i = 0; i < plsize; i++) {
             pt.x = pc_last_livox->points[i].x;
             pt.y = pc_last_livox->points[i].y;
             pt.z = pc_last_livox->points[i].z;
-            rclcpp::Time timestamp_ros(static_cast<int64_t>(pc_last_livox->points[i].timestamp),
-                rcl_clock_type_t::RCL_ROS_TIME);
-            pt.intensity = (timestamp_ros - timestamp_begin).seconds() * 1.0e3; 
+            RosTime timestamp_ros(static_cast<int64_t>(pc_last_livox->points[i].timestamp)
+                      #ifdef USE_ROS_2
+                                  ,rcl_clock_type_t::RCL_ROS_TIME
+                      #endif
+                                  );
+            pt.intensity = toRosTimeSec(timestamp_ros - timestamp_begin) * 1.0e3;
             pt.curvature = pc_last_livox->points[i].intensity;
 
             if (pt.intensity >= 0) {
@@ -391,7 +457,7 @@ class Mid360BoxiBuff : public MappingBase<pcl::PointXYZINormal>
             }
         }
         this->pc_last->header.frame_id = this->frame_id;
-        this->pc_last->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        this->pc_last->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         std::vector<int> indices;
         pcl::removeNaNFromPointCloud(*this->pc_last, *this->pc_last, indices);
         if (this->pc_last->points.empty()) return;
@@ -399,14 +465,14 @@ class Mid360BoxiBuff : public MappingBase<pcl::PointXYZINormal>
         this->pc_last_ds->clear();
         ds_filter_each_scan.filter(*this->pc_last_ds);
         pc_last_ds->header.frame_id = this->frame_id;
-        pc_last_ds->header.stamp = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        pc_last_ds->header.stamp = toRosTimeNs(livox_msg_in->header.stamp);
         mtx.lock();
         this->pc_L_buff.push_back(*pc_last_ds);
         mtx.unlock();
     }
 
   private:
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pc_subscription_mid360;
+    RosSubscriberSharedPtr<MsgPointCloud2> pc_subscription_mid360;
 };
 
 class Mapping
@@ -414,17 +480,29 @@ class Mapping
 
 public:
 
-Mapping(rclcpp::Node::SharedPtr &nh, std::vector<MappingBase<pcl::PointXYZINormal>*>& mappings)
+Mapping(NodeHandlePtr &nh, std::vector<MappingBase<pcl::PointXYZINormal>*>& mappings)
     {
-        sub_start = nh->create_subscription<std_msgs::msg::Int64>("/start_time", 100, std::bind(&Mapping::startCallBack, this, std::placeholders::_1));
+#ifdef USE_ROS_2
+        sub_start = nh->create_subscription<MsgInt64>("/start_time", 100, std::bind(&Mapping::startCallBack, this, std::placeholders::_1));
         spl_window_st_ns = 0;
-        sub_est = nh->create_subscription<estimate_msgs::msg::Estimate>("/est_window", 10000, std::bind(&Mapping::getEstCallback, this, std::placeholders::_1));
-        pub_path = nh->create_publisher<nav_msgs::msg::Path>("traj_path", 100);
-        pub_knots = nh->create_publisher<sensor_msgs::msg::PointCloud>("active_control_points",20);
+        sub_est = nh->create_subscription<MsgEstimate>("/est_window", 10000, std::bind(&Mapping::getEstCallback, this, std::placeholders::_1));
+        pub_path = nh->create_publisher<MsgPath>("traj_path", 100);
+        pub_knots = nh->create_publisher<MsgPointCloud>("active_control_points",20);
         opt_old_path.header.frame_id = odom_id;
         vis_maps = mappings;
-        pub_odom = nh->create_publisher<nav_msgs::msg::Odometry>("odometry", 500);
+        pub_odom = nh->create_publisher<MsgOdometry>("odometry", 500);
         br = std::make_shared<tf2_ros::TransformBroadcaster>(nh);
+#else
+        sub_start = std::make_shared<ros::Subscriber>(nh->subscribe<MsgInt64>("/start_time", 100, std::bind(&Mapping::startCallBack, this, std::placeholders::_1)));
+        spl_window_st_ns = 0;
+        sub_est = std::make_shared<ros::Subscriber>(nh->subscribe<MsgEstimate>("/est_window", 10000, std::bind(&Mapping::getEstCallback, this, std::placeholders::_1)));
+        pub_path = std::make_shared<ros::Publisher>(nh->advertise<MsgPath>("traj_path", 100));
+        pub_knots = std::make_shared<ros::Publisher>(nh->advertise<MsgPointCloud>("active_control_points",20));
+        opt_old_path.header.frame_id = odom_id;
+        vis_maps = mappings;
+        pub_odom = std::make_shared<ros::Publisher>(nh->advertise<MsgOdometry>("odometry", 500));
+        br = std::make_shared<tf2_ros::TransformBroadcaster>();
+#endif
     }
 
     void lock_mappings() {
@@ -437,12 +515,12 @@ Mapping(rclcpp::Node::SharedPtr &nh, std::vector<MappingBase<pcl::PointXYZINorma
         for (auto vis_map : vis_maps) {
             vis_map->mtx.unlock();
         }
-    }    
+    }
 
     void process() {
-        rclcpp::Rate rate(20);
+        RosRate rate(20);
         int64_t num_knot = 0;
-        while (true) {
+        while (ros_ok()) {
             if (if_init_succeed && spline_global.numKnots() > num_knot) {
                 lock_mappings();
                 publishPath();
@@ -455,9 +533,11 @@ Mapping(rclcpp::Node::SharedPtr &nh, std::vector<MappingBase<pcl::PointXYZINorma
                 rate.sleep();
                 continue;
             }
+            //ROS_INFO_STREAM("process scan...");
             for (const auto vis_map : vis_maps) {
                 vis_map->processScan(&spline_global, spl_window_st_ns);  
-            }                     
+            }
+            //ROS_INFO_STREAM("scan processed.");
         }
     }
 
@@ -465,12 +545,12 @@ private:
     std::string node_name = "Mapping";
     int64_t spl_window_st_ns;
     SplineState spline_global;
-    rclcpp::Subscription<estimate_msgs::msg::Estimate>::SharedPtr sub_est;
-    rclcpp::Subscription<std_msgs::msg::Int64>::SharedPtr sub_start;
-    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_odom;
-    nav_msgs::msg::Path opt_old_path;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud>::SharedPtr pub_knots;
-    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_path;
+    RosSubscriberSharedPtr<MsgEstimate> sub_est;
+    RosSubscriberSharedPtr<MsgInt64> sub_start;
+    RosPublisherSharedPtr<MsgOdometry> pub_odom;
+    MsgPath opt_old_path;
+    RosPublisherSharedPtr<MsgPointCloud> pub_knots;
+    RosPublisherSharedPtr<MsgPath> pub_path;
     std::vector<MappingBase<pcl::PointXYZINormal>*> vis_maps;
     const std::string frame_id = "base_link";
     const std::string odom_id = "odom";
@@ -480,21 +560,21 @@ private:
 
     void displayControlPoints()
     {
-        sensor_msgs::msg::PointCloud points_msg;
+        MsgPointCloud points_msg;
         points_msg.header.frame_id = odom_id;
-        points_msg.header.stamp = rclcpp::Time(spline_global.minTimeNs());
+        points_msg.header.stamp = RosTimeFromNs(spline_global.minTimeNs());
         for (int64_t i = spline_global.numKnots() - 4; i < spline_global.numKnots(); i++) {
             points_msg.points.push_back(CommonUtils::getPointMsg(spline_global.getKnotPos(i)));
         }
         pub_knots->publish(points_msg);
     }
 
-    void getEstCallback(const estimate_msgs::msg::Estimate::SharedPtr est_msg)
+    void getEstCallback(const MsgEstimateConstPtr est_msg)
     {
         if (!if_init_succeed) {
             return;
         }
-        estimate_msgs::msg::Spline spline_msg = est_msg->spline;
+        MsgSpline spline_msg = est_msg->spline;
         SplineState spline_w;
         
         spline_w.init(spline_msg.dt, 0, spline_msg.start_t, spline_msg.start_idx);
@@ -505,7 +585,7 @@ private:
         }
         Eigen::Quaterniond q_idle0 = Eigen::Quaterniond(spline_msg.start_q.w, spline_msg.start_q.x, spline_msg.start_q.y, spline_msg.start_q.z);
         for (int i = 0; i < 3; i++) {
-            estimate_msgs::msg::Knot idle = spline_msg.idles[i];
+            MsgKnot idle = spline_msg.idles[i];
             Eigen::Vector3d t_idle(idle.position.x, idle.position.y, idle.position.z);
             Eigen::Vector3d quat_idle(idle.orientation_del.x, idle.orientation_del.y, idle.orientation_del.z);
             spline_w.setIdles(i, t_idle, quat_idle, q_idle0);
@@ -522,15 +602,16 @@ private:
         if (opt_old_path.poses.empty()) {
             return;
         }
-        nav_msgs::msg::Odometry odom_msg;
-        geometry_msgs::msg::PoseStamped odom_pose = opt_old_path.poses.back();
-        odom_msg.header.stamp = rclcpp::Time(odom_pose.header.stamp);
+        MsgOdometry odom_msg;
+        MsgPoseStamped odom_pose = opt_old_path.poses.back();
+        odom_msg.header.stamp = RosTimeFromNs(odom_pose.header.stamp);
         odom_msg.header.frame_id = odom_id;
         odom_msg.child_frame_id = frame_id;
         odom_msg.pose.pose = odom_pose.pose;
         pub_odom->publish(odom_msg);      
-        geometry_msgs::msg::TransformStamped transformStamped;
-        transformStamped.header.stamp = odom_msg.header.stamp;
+
+        MsgTransformStamped transformStamped;
+        transformStamped.header.stamp = RosTimeFromNs(odom_msg.header.stamp);
         transformStamped.header.frame_id = odom_id;
         transformStamped.child_frame_id = frame_id;
         transformStamped.transform.translation.x = odom_pose.pose.position.x;
@@ -538,7 +619,7 @@ private:
         transformStamped.transform.translation.z = odom_pose.pose.position.z;
         transformStamped.transform.rotation = odom_pose.pose.orientation;
         br->sendTransform(transformStamped);
-        transformStamped.header.stamp = odom_msg.header.stamp;
+        transformStamped.header.stamp = RosTimeFromNs(odom_msg.header.stamp);
         transformStamped.header.frame_id = frame_id;
         transformStamped.child_frame_id = "imu";
         transformStamped.transform.translation.x = 0;
@@ -550,7 +631,7 @@ private:
         transformStamped.transform.rotation.z = 0;
         br->sendTransform(transformStamped);
 
-        transformStamped.header.stamp = odom_msg.header.stamp;
+        transformStamped.header.stamp = RosTimeFromNs(odom_msg.header.stamp);
         transformStamped.header.frame_id = frame_id;
         transformStamped.child_frame_id = "lidar";
         transformStamped.transform.translation.x = 0;
@@ -563,7 +644,7 @@ private:
         br->sendTransform(transformStamped);
     }
 
-    void startCallBack(const std_msgs::msg::Int64::SharedPtr start_time_msg)
+    void startCallBack(const MsgInt64ConstPtr start_time_msg)
     {
         int64_t bag_start_time = start_time_msg->data;
         spline_global.init(0, 0, bag_start_time, 0);
@@ -583,21 +664,37 @@ private:
             t_ns += 1e8;
         }
         pub_path->publish(opt_old_path);
-    }         
-
+    }
 };
 
 int main(int argc, char** argv) {
+#ifdef USE_ROS_2
     rclcpp::init(argc, argv);
     auto nh = rclcpp::Node::make_shared("Mapping");
+#else
+    ros::init(argc, argv,"Mapping");
+    auto pnh = ros::NodeHandle();//::make_shared("Mapping");
+    auto nh = &pnh;
+#endif
     std::vector<LidarConfig> lidars;
+#ifdef USE_ROS_2
     auto lidar_names = nh->declare_parameter<std::vector<std::string>>("lidars", std::vector<std::string>());
     assert(nh->get_parameter({"lidars"}, lidar_names));
+#else
+    std::vector<std::string> lidar_names;
+    nh->param<std::vector<std::string>>("lidars", lidar_names, std::vector<std::string>());
+#endif
     if (lidar_names.empty()) {
         lidars.emplace_back(nh, "");
     } else {
         for (const auto& lidar_name : lidar_names) {
-            lidars.emplace_back(nh, lidar_name + ".");
+            lidars.emplace_back(nh, lidar_name +
+                    #ifdef USE_ROS_2
+                                "."
+                    #else
+                                "/"
+                    #endif
+                                );
         }
     }
     std::vector<MappingBase<pcl::PointXYZINormal>*> buffs;
@@ -620,7 +717,15 @@ int main(int argc, char** argv) {
     }
     Mapping mapping(nh, buffs);
     std::thread mappingThread{&Mapping::process, &mapping};
+#ifdef USE_ROS_2
     rclcpp::spin(nh);
+#else
+    ros::spin();
+#endif
     mappingThread.join();
+#ifdef USE_ROS_2
     rclcpp::shutdown();
+#else
+    ros::shutdown();
+#endif
 }
