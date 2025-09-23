@@ -11,7 +11,7 @@ Ouster:
   q_lb: [0.0, -1.0, -0.0, -0.0]
   t_lb: [0.037, -0.0084, -0.02558]
   w_pt: 0.01
-lidar_time_offset: 0.0
+stamp_at_front: true
 
 knot_hz: 100
 if_lidar_only: false

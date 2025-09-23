@@ -283,7 +283,7 @@ private:
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last_ds;
     pcl::PointCloud<pcl::PointXYZINormal> pc_world;
     int point_filter_num = 1;
-    int64_t time_offset = 0;
+    bool stamp_at_front = true;
 
     std::vector<BoxPointType> cub_needrm;
     BoxPointType LocalMap_Points;
@@ -374,8 +374,7 @@ private:
         pc_last.reset(new pcl::PointCloud<pcl::PointXYZINormal>());
         pc_last_ds.reset(new pcl::PointCloud<pcl::PointXYZINormal>());
         NUM_MATCH_POINTS = CommonUtils::readParam<int>(nh, "num_nn", 5);
-        double lidar_time_offset = CommonUtils::readParam<double>(nh, "lidar_time_offset", 0.0);
-        time_offset = 1e9*lidar_time_offset;
+        stamp_at_front = CommonUtils::readParam<bool>(nh, "stamp_at_front", true);
     }
 
     void initFilter(int64_t start_t_ns, Eigen::Vector3d t_init = Eigen::Vector3d::Zero(), Eigen::Quaterniond q_init = Eigen::Quaterniond::Identity())
@@ -423,9 +422,16 @@ private:
         size_t plsize = pc_last_ouster->size();
         if (plsize == 0) return;
         pc_last->reserve(plsize);
-        int64_t time_begin = toRosTimeNs(ouster_msg_in->header.stamp) - time_offset;
-        static int64_t last_t_ns = time_begin;
+        int64_t time_begin = toRosTimeNs(ouster_msg_in->header.stamp);
+
         int64_t max_ofs_ns = 0;
+        for ( const auto & pt : pc_last_ouster->points)
+            if ( pt.t > max_ofs_ns ) max_ofs_ns = pt.t;
+
+        if ( !stamp_at_front )
+            time_begin -= max_ofs_ns;
+
+        static int64_t last_t_ns = time_begin;
         pcl::PointXYZINormal pt;
         float blind = lidar.blind;
         for (unsigned int i = 0; i < plsize; ++i) {
@@ -437,8 +443,8 @@ private:
                 pt.curvature = pc_last_ouster->points[i].intensity;
                 if (pt.intensity >= 0 && pt.x*pt.x+pt.y*pt.y+pt.z*pt.z > (blind * blind) && pc_last_ouster->points[i].t + time_begin > last_t_ns) {
                     pc_last->points.push_back(pt);
-                    int64_t ofs = pc_last_ouster->points[i].t;
-                    max_ofs_ns = max_ofs_ns > ofs ? max_ofs_ns : ofs;
+                    //int64_t ofs = pc_last_ouster->points[i].t;
+                    //max_ofs_ns = max_ofs_ns > ofs ? max_ofs_ns : ofs; // incorrect place! has to be done for all points!
                 }
             }
         }
