@@ -2,8 +2,19 @@
 
 #include "utils/common_utils.h"
 #include "utils/math_tools.h"
+#ifdef USE_ROS_2
 #include "estimate_msgs/msg/spline.hpp"
 #include "estimate_msgs/msg/knot.hpp"
+using MsgKnot = estimate_msgs::msg::Knot;
+using MsgSpline = estimate_msgs::msg::Spline;
+using MsgEstimate = estimate_msgs::msg::Estimate;
+#else
+#include "estimate_msgs/Spline.h"
+#include "estimate_msgs/Knot.h"
+using MsgKnot = estimate_msgs::Knot;
+using MsgSpline = estimate_msgs::Spline;
+using MsgEstimate = estimate_msgs::Estimate;
+#endif
 
 template <class MatT>
 struct JacobianStruct {
@@ -321,7 +332,7 @@ class SplineState
         }
     }  
 
-    void getSplineMsg(estimate_msgs::msg::Spline& spline_msg, const int start_i)
+    void getSplineMsg(MsgSpline& spline_msg, const int start_i)
     {
         static int last_start_idx = 0;
         spline_msg.dt = dt_ns;
@@ -329,7 +340,7 @@ class SplineState
         spline_msg.start_idx = std::min(sidx, last_start_idx+1);
         spline_msg.start_t = getKnotTimeNs(num_knot - 5);
         for (size_t i = spline_msg.start_idx; i < (size_t) num_knot; i++) {
-            estimate_msgs::msg::Knot knot_msg;
+            MsgKnot knot_msg;
             knot_msg.position.x = t_knots[i].x();
             knot_msg.position.y = t_knots[i].y();
             knot_msg.position.z = t_knots[i].z();
@@ -339,7 +350,7 @@ class SplineState
             spline_msg.knots.push_back(knot_msg);
         }
         for (int i = 0; i < 3; i++) {
-            estimate_msgs::msg::Knot idle_msg;
+            MsgKnot idle_msg;
             idle_msg.position.x = t_idle[i].x();
             idle_msg.position.y = t_idle[i].y();
             idle_msg.position.z = t_idle[i].z();

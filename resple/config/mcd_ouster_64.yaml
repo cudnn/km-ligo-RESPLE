@@ -1,0 +1,41 @@
+topic_imu: /vn200/imu
+acc_ratio: false
+lidars: ["Ouster"]
+Ouster:
+  topic_lidar: /os_cloud_node/points
+  lidar_type: Ouster
+  scan_line: 64
+  blind: 1.0
+  #q_lb: [0.013987044904834, 0.999880550171830, -0.005631361428549, -0.003396429208620]
+  #t_lb: [-0.048945211204947, -0.031269290603481, -0.017555157942226]
+  q_lb: [0.013987044904834, -0.999880550171830, 0.005631361428549, 0.003396429208620]
+  t_lb: [0.0484694, -0.0313099, -0.0187615]
+  w_pt: 0.01
+stamp_at_front: false
+
+knot_hz: 100
+if_lidar_only: false
+
+ds_scan_voxel: 0.5
+point_filter_num: 2
+nn_thresh: 0.5
+coeff_cov: 2.0
+num_nn: 5
+
+ds_lm_voxel: 0.5
+cube_len: 1000.0
+
+cov_P0: 0.02
+cov_RCP_pos_old: 0.1
+cov_RCP_ort_old: 0.1
+cov_RCP_pos_new: 1.0
+cov_RCP_ort_new: 1.0
+std_sys_pos: 0.1
+std_sys_ort: 0.1
+cov_acc: [1.0,1.0,1.0]
+cov_gyro: [0.1,0.1,0.1]
+cov_ba: [0.2, 0.2, 0.2]
+cov_bg: [0.2, 0.2, 0.2]
+n_iter: 1
+num_points_upd: 500
+

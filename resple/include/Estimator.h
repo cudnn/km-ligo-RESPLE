@@ -263,7 +263,7 @@ class Estimator
     void updateLiDARInertial(Eigen::aligned_deque<PointData>& pt_meas, Eigen::aligned_deque<ImuData>& imu_meas, int num_valid, const Eigen::Matrix<double, XSIZE, 1>& x_prop, 
         const Eigen::Matrix<double, XSIZE, XSIZE>& P_prop, const double pt_thresh, const double cov_thresh, const Eigen::Vector3d& g, const Eigen::Vector3d& cov_acc, const Eigen::Vector3d& cov_gyro)
     {
-        Eigen::Matrix<double, 6, 1> cov_imu_inv =  Eigen::Matrix<double, 6, 1>(1/cov_acc[0], 1/cov_acc[1], 1/cov_acc[2], 1/cov_gyro[0], 1/cov_gyro[1], 1/cov_gyro[2]);
+        Eigen::Matrix<double, 6, 1> cov_imu_inv =  (Eigen::Matrix<double, 6, 1>() << 1/cov_acc[0], 1/cov_acc[1], 1/cov_acc[2], 1/cov_gyro[0], 1/cov_gyro[1], 1/cov_gyro[2]).finished();
         #pragma omp parallel for num_threads(NUM_OF_THREAD) schedule(dynamic)
         for (size_t i = 0; i < pt_meas.size(); i++) {
             PointData& pt_data = pt_meas[i];
@@ -328,7 +328,7 @@ class Estimator
                     idx_offset += 6;
                     id_imu++;
             }
-        }        
+        }
         update(innv, mat_cov_inv, H, x_prop, P_prop);        
     }
 

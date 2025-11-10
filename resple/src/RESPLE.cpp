@@ -1,3 +1,4 @@
+#ifdef USE_ROS_2
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/int64.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -9,24 +10,60 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <geometry_msgs/msg/point.hpp>
+#else
+#include <ros/ros.h>
+#include <std_msgs/Int64.h>
+#include <std_msgs/Bool.h>
+#include <sensor_msgs/Imu.h>
+#include <sensor_msgs/PointCloud.h>
+#include <sensor_msgs/PointCloud2.h>
+#include <nav_msgs/Path.h>
+#include <nav_msgs/Odometry.h>
+#include <geometry_msgs/TransformStamped.h>
+#include <visualization_msgs/MarkerArray.h>
+#include <geometry_msgs/Point.h>
+#endif
+
 #include <tf2_ros/transform_broadcaster.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <queue>
 #include <thread>
 #include <mutex>
 #include <boost/make_shared.hpp>
+
+#ifdef USE_ROS_2
 #include <rclcpp/service.hpp>
 #include <std_srvs/srv/empty.hpp>
+#else
+#include <ros/service.h>
+#include <std_srvs/Empty.h>
+#endif
+
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
+
+#ifdef USE_ROS_2
 #include "livox_interfaces/msg/custom_msg.hpp"
 #include "livox_ros_driver/msg/custom_msg.hpp"
 #include "livox_ros_driver2/msg/custom_msg.hpp"
 #include "estimate_msgs/msg/calib.hpp"
 #include "estimate_msgs/msg/spline.hpp"
 #include "estimate_msgs/msg/estimate.hpp"
+#else
+#include "livox_ros_driver/CustomMsg.h"
+#include "livox_ros_driver2/CustomMsg.h"
+#include "livox_interfaces/CustomMsg.h"
+#include "estimate_msgs/Calib.h"
+#include "estimate_msgs/Spline.h"
+#include "estimate_msgs/Estimate.h"
+#endif
+
 #include "Estimator.h"
+
+#include "FwdDec.hpp"
+
+std::shared_ptr<std::ofstream> posesFile = nullptr;
 
 KD_TREE<pcl::PointXYZINormal> ikdtree;
 
@@ -34,59 +71,103 @@ class RESPLE
 {
 
 public:
-    RESPLE(rclcpp::Node::SharedPtr& nh) 
+    RESPLE(NodeHandlePtr& nh)
     {
         readParameters(nh);
         if (!if_lidar_only) {
             std::string imu_type = CommonUtils::readParam<std::string>(nh, "topic_imu");
-            sub_imu = nh->create_subscription<sensor_msgs::msg::Imu>(imu_type, 2000000, std::bind(&RESPLE::getImuCallback, this, std::placeholders::_1));
-        }        
-        pub_est = nh->create_publisher<estimate_msgs::msg::Estimate>("est_window", 50);
-        pub_start_time = nh->create_publisher<std_msgs::msg::Int64>("start_time", 50);
-        pub_cur_scan = nh->create_publisher<sensor_msgs::msg::PointCloud2>("current_scan", 2);
-        br = std::make_shared<tf2_ros::TransformBroadcaster>(nh);        
+#ifdef USE_ROS_2
+            sub_imu = nh->create_subscription<MsgImu>(imu_type, 100, std::bind(&RESPLE::getImuCallback, this, std::placeholders::_1));
+        }
+        pub_est = nh->create_publisher<MsgEstimate>("est_window", 50);
+        pub_start_time = nh->create_publisher<MsgInt64>("start_time", 50);
+        pub_cur_scan = nh->create_publisher<MsgPointCloud2>("current_scan", 2);
+        br = std::make_shared<tf2_ros::TransformBroadcaster>(nh);
+#else
+            sub_imu = std::make_shared<ros::Subscriber>(nh->subscribe<MsgImu>(imu_type, 100, std::bind(&RESPLE::getImuCallback, this, std::placeholders::_1)));
+        }
+        pub_est = std::make_shared<ros::Publisher>(nh->advertise<MsgEstimate>("est_window", 50));
+        pub_start_time = std::make_shared<ros::Publisher>(nh->advertise<MsgInt64>("start_time", 50));
+        pub_cur_scan = std::make_shared<ros::Publisher>(nh->advertise<MsgPointCloud2>("current_scan", 2));
+        br = std::make_shared<tf2_ros::TransformBroadcaster>();
+#endif
+#ifdef USE_ROS_2
         auto lidar_names = nh->declare_parameter<std::vector<std::string>>("lidars", std::vector<std::string>());
         assert(nh->get_parameter({"lidars"}, lidar_names));
+#else
+        std::vector<std::string> lidar_names;
+        nh->param<std::vector<std::string>>("lidars", lidar_names, std::vector<std::string>());
+#endif
         if (lidar_names.empty()) {
             LidarConfig lidar(nh, "");
             lidars.emplace(lidar.type, lidar);
             lidars_data.emplace(std::piecewise_construct, std::make_tuple(lidar.type), std::make_tuple());
         } else {
             for (const auto& lidar_name : lidar_names) {
-                LidarConfig lidar(nh, lidar_name + ".");
+                LidarConfig lidar(nh, lidar_name +
+#ifdef USE_ROS_2
+            "."
+#else
+            "/"
+#endif
+                                  );
                 lidars.emplace(lidar.type, lidar);
                 lidars_data.emplace(std::piecewise_construct, std::make_tuple(lidar.type), std::make_tuple());
             }
-        }    
+        }
+#ifdef USE_ROS_2
         for (const auto& [lidar_name, lidar] : lidars) {
             if (!lidar.type.compare("Ouster")) {
-                sub_ouster = nh->create_subscription<sensor_msgs::msg::PointCloud2>(
-                        lidar.topic, 200000, std::bind(&RESPLE::ousterLidarCallback<ouster_ros::Point>, this, std::placeholders::_1));
+                sub_ouster = nh->create_subscription<MsgPointCloud2>(
+                        lidar.topic, 2, std::bind(&RESPLE::ousterLidarCallback<ouster_ros::Point>, this, std::placeholders::_1));
             } else if (!lidar.type.compare("Mid70Avia")) {
-                sub_livox = nh->create_subscription<livox_ros_driver::msg::CustomMsg>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxLidarCallback, this, std::placeholders::_1));
+                sub_livox = nh->create_subscription<MsgLivoxCustomMsg>(
+                        lidar.topic, 10, std::bind(&RESPLE::livoxLidarCallback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("HAP360")) {
-                sub_livox2 = nh->create_subscription<livox_ros_driver2::msg::CustomMsg>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxLidar2Callback, this, std::placeholders::_1));
+                sub_livox2 = nh->create_subscription<MsgLivox2CustomMsg>(
+                        lidar.topic, 10, std::bind(&RESPLE::livoxLidar2Callback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("AviaResple")) {
-                sub_livox_avia = nh->create_subscription<livox_interfaces::msg::CustomMsg>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxAVIACallback, this, std::placeholders::_1));
+                sub_livox_avia = nh->create_subscription<MsgInterfacesCustomMsg>(
+                        lidar.topic, 10, std::bind(&RESPLE::livoxAVIACallback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("Hesai")) {
-                sub_hesai = nh->create_subscription<sensor_msgs::msg::PointCloud2>(
-                        lidar.topic, 200000, std::bind(&RESPLE::hesaiLidarCallback, this, std::placeholders::_1));
+                sub_hesai = nh->create_subscription<MsgPointCloud2>(
+                        lidar.topic, 2, std::bind(&RESPLE::hesaiLidarCallback, this, std::placeholders::_1));
             } else if (!lidar.type.compare("Mid360Boxi")) {
-                sub_livox_mid360_boxi = nh->create_subscription<sensor_msgs::msg::PointCloud2>(
-                        lidar.topic, 200000, std::bind(&RESPLE::livoxMid360BoxiCallback, this, std::placeholders::_1));
+                sub_livox_mid360_boxi = nh->create_subscription<MsgPointCloud2>(
+                        lidar.topic, 2, std::bind(&RESPLE::livoxMid360BoxiCallback, this, std::placeholders::_1));
             }
-        }        
+        }
+#else
+        for (const auto& [lidar_name, lidar] : lidars) {
+            if (!lidar.type.compare("Ouster")) {
+                sub_ouster = std::make_shared<ros::Subscriber>(nh->subscribe<MsgPointCloud2>(
+                        lidar.topic, 2, std::bind(&RESPLE::ousterLidarCallback<ouster_ros::Point>, this, std::placeholders::_1)));
+            } else if (!lidar.type.compare("Mid70Avia")) {
+                sub_livox = std::make_shared<ros::Subscriber>(nh->subscribe<MsgLivoxCustomMsg>(
+                        lidar.topic, 10, std::bind(&RESPLE::livoxLidarCallback, this, std::placeholders::_1)));
+            } else if (!lidar.type.compare("HAP360")) {
+                sub_livox2 = std::make_shared<ros::Subscriber>(nh->subscribe<MsgLivox2CustomMsg>(
+                        lidar.topic, 10, std::bind(&RESPLE::livoxLidar2Callback, this, std::placeholders::_1)));
+            } else if (!lidar.type.compare("AviaResple")) {
+                sub_livox_avia = std::make_shared<ros::Subscriber>(nh->subscribe<MsgInterfacesCustomMsg>(
+                        lidar.topic, 10, std::bind(&RESPLE::livoxAVIACallback, this, std::placeholders::_1)));
+            } else if (!lidar.type.compare("Hesai")) {
+                sub_hesai = std::make_shared<ros::Subscriber>(nh->subscribe<MsgPointCloud2>(
+                        lidar.topic, 2, std::bind(&RESPLE::hesaiLidarCallback, this, std::placeholders::_1)));
+            } else if (!lidar.type.compare("Mid360Boxi")) {
+                sub_livox_mid360_boxi = std::make_shared<ros::Subscriber>(nh->subscribe<MsgPointCloud2>(
+                        lidar.topic, 2, std::bind(&RESPLE::livoxMid360BoxiCallback, this, std::placeholders::_1)));
+            }
+        }
+#endif
     }
 
     void processData()
     {
-        rclcpp::Rate rate(20);
+        RosRate rate(20);
         int64_t max_spl_knots = 0;
         int64_t t_last_map_upd = 0;
-        while (true) {      
+        while (ros_ok()) {
             for (auto& [lidar_name, lidar_data] : lidars_data) {
                 while (!lidar_data.t_buff.empty()) {
                     pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_frame(new pcl::PointCloud<pcl::PointXYZINormal>());
@@ -109,19 +190,19 @@ public:
                         lidar_data.pt_buff.push_back(pt);
                     }
                 }
-            }            
+            }
             if (!if_lidar_only && !imu_int_buff.empty()) {
                 m_buff.lock();
-                Eigen::aligned_vector<sensor_msgs::msg::Imu::SharedPtr> imu_buff_msg = imu_int_buff;
+                Eigen::aligned_vector<MsgImuConstPtr> imu_buff_msg = imu_int_buff;
                 imu_int_buff.clear();
                 m_buff.unlock();
                 for (size_t i = 0; i < imu_buff_msg.size(); i++) {
                     const auto imu_msg = imu_buff_msg[i];
-                    int64_t t_ns = rclcpp::Time(imu_msg->header.stamp).nanoseconds();
+                    int64_t t_ns = toRosTimeNs(imu_msg->header.stamp);
                     Eigen::Vector3d acc(imu_msg->linear_acceleration.x, imu_msg->linear_acceleration.y, imu_msg->linear_acceleration.z);
                     if (acc_ratio) acc *= 9.81;
                     Eigen::Vector3d gyro(imu_msg->angular_velocity.x, imu_msg->angular_velocity.y, imu_msg->angular_velocity.z);
-                    ImuData imu(t_ns, gyro, acc); 
+                    ImuData imu(t_ns, gyro, acc);
                     imu_buff.push_back(imu);
                 }
             }
@@ -133,22 +214,22 @@ public:
                 int64_t max_time_ns = pt_meas.back().time_ns;
                 if (if_lidar_only) {
                     estimator_lo.propRCP(max_time_ns);
-                    estimator_lo.updateIEKFLiDAR(pt_meas, &ikdtree, param.nn_thresh, param.coeff_cov);  
+                    estimator_lo.updateIEKFLiDAR(pt_meas, &ikdtree, param.nn_thresh, param.coeff_cov);
                 } else {
                     if (!imu_meas.empty()) {
                         max_time_ns = std::max(imu_meas.back().time_ns, max_time_ns);
                     }
                     while (!imu_meas.empty() && imu_meas.front().time_ns < spline->maxTimeNs() - spline->getKnotTimeIntervalNs()) {
                         imu_meas.pop_front();
-                    }                         
+                    }
                     estimator_lio.propRCP(max_time_ns);
-                    estimator_lio.updateIEKFLiDARInertial(pt_meas, &ikdtree, param.nn_thresh, imu_meas, gravity, param.cov_acc, param.cov_gyro, param.coeff_cov);  
+                    estimator_lio.updateIEKFLiDARInertial(pt_meas, &ikdtree, param.nn_thresh, imu_meas, gravity, param.cov_acc, param.cov_gyro, param.coeff_cov);
                 }
                 #pragma omp parallel for num_threads(NUM_OF_THREAD)
                 for (size_t i = 0; i < pt_meas.size(); i++) {
-                    PointData& pt_data = pt_meas[i];            
+                    PointData& pt_data = pt_meas[i];
                     Association::pointBodyToWorld(pt_data.time_ns, spline, pt_data.pt, pt_data.pt_w, pt_data.t_bl, pt_data.q_bl);
-                }            
+                }
                 for (size_t i = 0; i < pt_meas.size(); i++) {
                     PointData& pt_data = pt_meas[i];
                     pc_world.points.push_back(pt_data.pt_w);
@@ -156,14 +237,14 @@ public:
                 }
                 pt_meas.clear();
                 if (spline->numKnots() > max_spl_knots) {
-                    estimate_msgs::msg::Spline spline_msg;
+                    MsgSpline spline_msg;
                     spline->getSplineMsg(spline_msg, std::max(int(max_spl_knots-1),0));
-                    estimate_msgs::msg::Estimate est_msg;
+                    MsgEstimate est_msg;
                     est_msg.spline = spline_msg;
                     est_msg.if_full_window.data = (spline->numKnots() >= 4);
                     est_msg.runtime.data = 0;
-                    pub_est->publish(est_msg);  
-                    max_spl_knots = spline->numKnots();       
+                    pub_est->publish(est_msg);
+                    max_spl_knots = spline->numKnots();
                 }
                 if (max_time_ns >= t_last_map_upd + 1e8) {
                     mapIncremental();
@@ -173,41 +254,41 @@ public:
                     accum_nearest_points.clear();
                     t_last_map_upd = max_time_ns;
                 }
-            }                      
+            }
         }
-    }    
+    }
 
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
 private:
 
     std::string node_name = "RESPLE";
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_ouster;
-    rclcpp::Subscription<livox_ros_driver::msg::CustomMsg>::SharedPtr sub_livox;
-    rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_livox2;
-    rclcpp::Subscription<livox_interfaces::msg::CustomMsg>::SharedPtr sub_livox_avia;
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_hesai;
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_livox_mid360_boxi;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_cur_scan;
-    rclcpp::Publisher<estimate_msgs::msg::Estimate>::SharedPtr pub_est;
-    rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr pub_start_time;
+    RosSubscriberSharedPtr<MsgPointCloud2> sub_ouster;
+    RosSubscriberSharedPtr<MsgLivoxCustomMsg> sub_livox;
+    RosSubscriberSharedPtr<MsgLivox2CustomMsg> sub_livox2;
+    RosSubscriberSharedPtr<MsgInterfacesCustomMsg> sub_livox_avia;
+    RosSubscriberSharedPtr<MsgPointCloud2> sub_hesai;
+    RosSubscriberSharedPtr<MsgPointCloud2> sub_livox_mid360_boxi;
+    RosPublisherSharedPtr<MsgPointCloud2> pub_cur_scan;
+    RosPublisherSharedPtr<MsgEstimate> pub_est;
+    RosPublisherSharedPtr<MsgInt64> pub_start_time;
     std::shared_ptr<tf2_ros::TransformBroadcaster> br;
     const std::string frame_id = "base_link";
-    const std::string odom_id = "odom";    
+    const std::string odom_id = "odom";
 
     std::map<std::string, LidarConfig> lidars;
     float ds_lm_voxel;
-    pcl::VoxelGrid<pcl::PointXYZINormal> ds_filter_body;    
+    pcl::VoxelGrid<pcl::PointXYZINormal> ds_filter_body;
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last;
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last_ds;
     pcl::PointCloud<pcl::PointXYZINormal> pc_world;
     int point_filter_num = 1;
-    int64_t time_offset = 0;
+    bool stamp_at_front = true;
 
     std::vector<BoxPointType> cub_needrm;
     BoxPointType LocalMap_Points;
     std::vector<Eigen::aligned_vector<pcl::PointXYZINormal>> accum_nearest_points;
-    double cube_len = 2000; 
+    double cube_len = 2000;
     const float MOV_THRESHOLD = 1.5f;
     float det_range = 100.0;
     bool if_init_map = false;
@@ -217,18 +298,18 @@ private:
         std::mutex mtx_pc;
         Eigen::aligned_deque<PointData> pt_buff;
     };
-    std::map<std::string, LidarData> lidars_data;    
-    Eigen::aligned_deque<PointData> pt_meas;    
+    std::map<std::string, LidarData> lidars_data;
+    Eigen::aligned_deque<PointData> pt_meas;
 
     bool if_lidar_only;
-    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu;
+    RosSubscriberSharedPtr<MsgImu> sub_imu;
     Eigen::aligned_deque<ImuData> imu_buff;
     Eigen::aligned_deque<ImuData> imu_meas;
-    Eigen::aligned_vector<sensor_msgs::msg::Imu::SharedPtr> imu_int_buff;    
+    Eigen::aligned_vector<MsgImuConstPtr> imu_int_buff;
     std::mutex m_buff;
     bool acc_ratio;
     Eigen::Vector3d cov_ba;
-    Eigen::Vector3d cov_bg;    
+    Eigen::Vector3d cov_bg;
     Eigen::Vector3d gravity;
     
     bool if_init_filter = false;
@@ -238,10 +319,10 @@ private:
     double cov_P0 = 0.02;
     double cov_RCP_pos_old = 0.02;
     double cov_RCP_ort_old = 0.02;
-    double cov_RCP_pos_new = 0.1;    
-    double cov_RCP_ort_new = 0.1;    
-    double cov_sys_pos = 0.1;    
-    double cov_sys_ort = 0.01;    
+    double cov_RCP_pos_new = 0.1;
+    double cov_RCP_ort_new = 0.1;
+    double cov_sys_pos = 0.1;
+    double cov_sys_ort = 0.01;
     Parameters param;
     int64_t dt_ns;
     int num_points_upd;
@@ -249,7 +330,7 @@ private:
     const std::string baselink_frame = "base_link";
     const std::string odom_frame = "odom";
 
-    void readParameters(rclcpp::Node::SharedPtr &nh)
+    void readParameters(NodeHandlePtr &nh)
     {
         ds_lm_voxel = CommonUtils::readParam<float>(nh, "ds_lm_voxel");
         float ds_scan_voxel = CommonUtils::readParam<float>(nh, "ds_scan_voxel");
@@ -259,16 +340,16 @@ private:
         if (!if_lidar_only) {
             acc_ratio = CommonUtils::readParam<bool>(nh, "acc_ratio");
             std::vector<double> bias_acc_var = CommonUtils::readParam<std::vector<double>>(nh, "cov_ba");
-            cov_ba << bias_acc_var.at(0), bias_acc_var.at(1), bias_acc_var.at(2);   
+            cov_ba << bias_acc_var.at(0), bias_acc_var.at(1), bias_acc_var.at(2);
             std::vector<double> bias_gyro_var = CommonUtils::readParam<std::vector<double>>(nh, "cov_bg");
-            cov_bg << bias_gyro_var.at(0), bias_gyro_var.at(1), bias_gyro_var.at(2);    
+            cov_bg << bias_gyro_var.at(0), bias_gyro_var.at(1), bias_gyro_var.at(2);
             std::vector<double> acc_var = CommonUtils::readParam<std::vector<double>>(nh, "cov_acc");
             param.cov_acc << acc_var.at(0), acc_var.at(1), acc_var.at(2);
             std::vector<double> gyro_var = CommonUtils::readParam<std::vector<double>>(nh, "cov_gyro");
-            param.cov_gyro << gyro_var.at(0), gyro_var.at(1), gyro_var.at(2);                              
+            param.cov_gyro << gyro_var.at(0), gyro_var.at(1), gyro_var.at(2);
         }
 
-        dt_ns = 1e9 / CommonUtils::readParam<int>(nh, "knot_hz");        
+        dt_ns = 1e9 / CommonUtils::readParam<int>(nh, "knot_hz");
         double dt_s = double(dt_ns) * 1e-9;
         cov_P0 = CommonUtils::readParam<double>(nh, "cov_P0");
         cov_P0 *= (dt_s*dt_s);
@@ -279,7 +360,7 @@ private:
         double std_pos = CommonUtils::readParam<double>(nh, "std_sys_pos");
         double std_ort = CommonUtils::readParam<double>(nh, "std_sys_ort");
         cov_sys_pos = std_pos*std_pos*dt_s*dt_s;
-        cov_sys_ort = std_ort*std_ort*dt_s*dt_s;   
+        cov_sys_ort = std_ort*std_ort*dt_s*dt_s;
         param.coeff_cov = CommonUtils::readParam<double>(nh, "coeff_cov", 10);
 
         cube_len = CommonUtils::readParam<double>(nh, "cube_len");
@@ -293,8 +374,7 @@ private:
         pc_last.reset(new pcl::PointCloud<pcl::PointXYZINormal>());
         pc_last_ds.reset(new pcl::PointCloud<pcl::PointXYZINormal>());
         NUM_MATCH_POINTS = CommonUtils::readParam<int>(nh, "num_nn", 5);
-        double lidar_time_offset = CommonUtils::readParam<double>(nh, "lidar_time_offset", 0.0);
-        time_offset = 1e9*lidar_time_offset;
+        stamp_at_front = CommonUtils::readParam<bool>(nh, "stamp_at_front", true);
     }
 
     void initFilter(int64_t start_t_ns, Eigen::Vector3d t_init = Eigen::Vector3d::Zero(), Eigen::Quaterniond q_init = Eigen::Quaterniond::Identity())
@@ -306,45 +386,52 @@ private:
         Q_block_old.bottomRightCorner<3, 3>() = cov_RCP_ort_old*cov_sys_ort *Eigen::Matrix3d::Identity();
         Eigen::Matrix<double, 6, 6> Q_block_new = Eigen::Matrix<double, 6, 6>::Zero();
         Q_block_new.topLeftCorner<3, 3>() = cov_RCP_pos_new*cov_sys_pos *Eigen::Matrix3d::Identity();
-        Q_block_new.bottomRightCorner<3, 3>() = cov_RCP_ort_new*cov_sys_ort *Eigen::Matrix3d::Identity();        
+        Q_block_new.bottomRightCorner<3, 3>() = cov_RCP_ort_new*cov_sys_ort *Eigen::Matrix3d::Identity();
         Q.topLeftCorner<6, 6>() = Q_block_old;
         Q.block<6, 6>(6, 6) = Q_block_old;
         Q.block<6, 6>(12, 12) = Q_block_old;
-        Q.bottomRightCorner<6, 6>() = Q_block_new;  
+        Q.bottomRightCorner<6, 6>() = Q_block_new;
         if (if_lidar_only) {
-            estimator_lo.setState(dt_ns, start_t_ns, t_init, q_init, Q.topLeftCorner<24, 24>(), cov_RCPs);  
+            estimator_lo.setState(dt_ns, start_t_ns, t_init, q_init, Q.topLeftCorner<24, 24>(), cov_RCPs);
             spline = estimator_lo.getSpline();
         } else {
             Eigen::Matrix<double, 30, 30> cov_x = Eigen::Matrix<double, 30, 30>::Zero();
             cov_x.topLeftCorner<24, 24>() = cov_RCPs;
             cov_x.block<3, 3>(24, 24) = cov_ba.asDiagonal();
-            cov_x.block<3, 3>(27, 27) = cov_bg.asDiagonal();            
-            estimator_lio.setState(dt_ns, start_t_ns, t_init, q_init, Q, cov_x);   
-            spline = estimator_lio.getSpline(); 
+            cov_x.block<3, 3>(27, 27) = cov_bg.asDiagonal();
+            estimator_lio.setState(dt_ns, start_t_ns, t_init, q_init, Q, cov_x);
+            spline = estimator_lio.getSpline();
         }
-    }     
+    }
 
-    void getImuCallback(const sensor_msgs::msg::Imu::SharedPtr imu_msg)
+    void getImuCallback(const MsgImuConstPtr imu_msg)
     {
         m_buff.lock();
         imu_int_buff.push_back(imu_msg);
-        m_buff.unlock();        
-    }    
+        m_buff.unlock();
+    }
 
     template<typename T>
-    void ousterLidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr ouster_msg_in)
+    void ousterLidarCallback(const MsgPointCloud2ConstPtr ouster_msg_in)
     {
         std::string name = "Ouster";
-        const LidarConfig& lidar = lidars.at(name);        
+        const LidarConfig& lidar = lidars.at(name);
         pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());
         typename pcl::PointCloud<T>::Ptr pc_last_ouster(new typename pcl::PointCloud<T>());
         pcl::fromROSMsg(*ouster_msg_in, *pc_last_ouster);
         size_t plsize = pc_last_ouster->size();
         if (plsize == 0) return;
         pc_last->reserve(plsize);
-        int64_t time_begin = rclcpp::Time(ouster_msg_in->header.stamp).nanoseconds() - time_offset;
-        static int64_t last_t_ns = time_begin;
+        int64_t time_begin = toRosTimeNs(ouster_msg_in->header.stamp);
+
         int64_t max_ofs_ns = 0;
+        for ( const auto & pt : pc_last_ouster->points)
+            if ( pt.t > max_ofs_ns ) max_ofs_ns = pt.t;
+
+        if ( !stamp_at_front )
+            time_begin -= max_ofs_ns;
+
+        static int64_t last_t_ns = time_begin;
         pcl::PointXYZINormal pt;
         float blind = lidar.blind;
         for (unsigned int i = 0; i < plsize; ++i) {
@@ -356,8 +443,8 @@ private:
                 pt.curvature = pc_last_ouster->points[i].intensity;
                 if (pt.intensity >= 0 && pt.x*pt.x+pt.y*pt.y+pt.z*pt.z > (blind * blind) && pc_last_ouster->points[i].t + time_begin > last_t_ns) {
                     pc_last->points.push_back(pt);
-                    int64_t ofs = pc_last_ouster->points[i].t;
-                    max_ofs_ns = max_ofs_ns > ofs ? max_ofs_ns : ofs;
+                    //int64_t ofs = pc_last_ouster->points[i].t;
+                    //max_ofs_ns = max_ofs_ns > ofs ? max_ofs_ns : ofs; // incorrect place! has to be done for all points!
                 }
             }
         }
@@ -365,19 +452,19 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.mtx_pc.unlock();
         last_t_ns = time_begin + max_ofs_ns;
-    }    
+    }
 
-    void livoxLidarCallback(const livox_ros_driver::msg::CustomMsg::SharedPtr livox_msg_in)
+    void livoxLidarCallback(const MsgLivoxCustomMsgConstPtr livox_msg_in)
     {
         std::string name = "Mid70Avia";
-        const LidarConfig& lidar = lidars.at(name);   
-        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());     
+        const LidarConfig& lidar = lidars.at(name);
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());
         int plsize = livox_msg_in->point_num;
         if (plsize == 0) return;
         pc_last->reserve(plsize);
-        int64_t time_begin = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        int64_t time_begin = toRosTimeNs(livox_msg_in->header.stamp);
         static int64_t last_t_ns = time_begin;
         int64_t max_ofs_ns = 0;
         int valid_point_num = 0;
@@ -386,7 +473,7 @@ private:
         pt_pre.y = livox_msg_in->points[0].y;
         pt_pre.z = livox_msg_in->points[0].z;
         int N_SCAN_LINES = lidar.scan_line;
-        float blind = lidar.blind;        
+        float blind = lidar.blind;
         for (int i = 1; i < plsize; ++i) {
             if ((livox_msg_in->points[i].line < N_SCAN_LINES) && ((livox_msg_in->points[i].tag & 0x30) == 0x10 || (livox_msg_in->points[i].tag & 0x30) == 0x00)) {
                 valid_point_num++;
@@ -406,7 +493,7 @@ private:
                     pt_pre = pt;
                 }
 
-            } 
+            }
         }
         LidarData& lidar_buffs = lidars_data.at(name);
         lidar_buffs.mtx_pc.lock();
@@ -414,17 +501,17 @@ private:
         lidar_buffs.t_buff.push_back(time_begin);
         lidar_buffs.mtx_pc.unlock();
         last_t_ns = time_begin + max_ofs_ns;
-    }    
+    }
 
-    void livoxLidar2Callback(const livox_ros_driver2::msg::CustomMsg::SharedPtr livox_msg_in)
+    void livoxLidar2Callback(const MsgLivox2CustomMsgConstPtr livox_msg_in)
     {
         std::string name = "HAP360";
-        const LidarConfig& lidar = lidars.at(name);     
-        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());        
+        const LidarConfig& lidar = lidars.at(name);
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());
         int plsize = livox_msg_in->point_num;
         if (plsize == 0) return;
         pc_last->reserve(plsize);
-        int64_t time_begin = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        int64_t time_begin = toRosTimeNs(livox_msg_in->header.stamp);
         static int64_t last_t_ns = time_begin;
         int64_t max_ofs_ns = 0;
         int valid_point_num = 0;
@@ -433,7 +520,7 @@ private:
         pt_pre.y = livox_msg_in->points[0].y;
         pt_pre.z = livox_msg_in->points[0].z;
         int N_SCAN_LINES = lidar.scan_line;
-        float blind = lidar.blind;          
+        float blind = lidar.blind;
         for (int i = 1; i < plsize; ++i) {
             if ((livox_msg_in->points[i].line < N_SCAN_LINES) && ((livox_msg_in->points[i].tag & 0x30) == 0x10 || (livox_msg_in->points[i].tag & 0x30) == 0x00)) {
                 valid_point_num++;
@@ -442,7 +529,7 @@ private:
                     pt.x = livox_msg_in->points[i].x;
                     pt.y = livox_msg_in->points[i].y;
                     pt.z = livox_msg_in->points[i].z;
-                    pt.intensity = float (livox_msg_in->points[i].offset_time) / float (1e6); 
+                    pt.intensity = float (livox_msg_in->points[i].offset_time) / float (1e6);
                     pt.curvature = livox_msg_in->points[i].reflectivity;
                     if (pt.intensity >= 0 && ((abs(pt.x - pt_pre.x) > 1e-7) || (abs(pt.y - pt_pre.y) > 1e-7) || (abs(pt.z - pt_pre.z) > 1e-7))
                                             && pt.x*pt.x+pt.y*pt.y+pt.z*pt.z > (blind * blind) && livox_msg_in->points[i].offset_time + time_begin > last_t_ns) {
@@ -452,25 +539,25 @@ private:
                     }
                     pt_pre = pt;
                 }
-            } 
+            }
         }
         LidarData& lidar_buffs = lidars_data.at(name);
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.mtx_pc.unlock();
         last_t_ns = time_begin + max_ofs_ns;
     }
 
-     void livoxAVIACallback(const livox_interfaces::msg::CustomMsg::SharedPtr livox_msg_in)
+     void livoxAVIACallback(const MsgInterfacesCustomMsgConstPtr livox_msg_in)
      {
         std::string name = "AviaResple";
-        const LidarConfig& lidar = lidars.at(name);       
-        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());      
+        const LidarConfig& lidar = lidars.at(name);
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());
         int plsize = livox_msg_in->point_num;
         if (plsize == 0) return;
         pc_last->reserve(plsize);
-        int64_t time_begin = rclcpp::Time(livox_msg_in->header.stamp).nanoseconds();
+        int64_t time_begin = toRosTimeNs(livox_msg_in->header.stamp);
         static int64_t last_t_ns = time_begin;
         int64_t max_ofs_ns = 0;
         int valid_point_num = 0;
@@ -479,7 +566,7 @@ private:
         pt_pre.y = livox_msg_in->points[0].y;
         pt_pre.z = livox_msg_in->points[0].z;
         int N_SCAN_LINES = lidar.scan_line;
-        float blind = lidar.blind;           
+        float blind = lidar.blind;
         for (int i = 1; i < plsize; ++i) {
             if ((livox_msg_in->points[i].line < N_SCAN_LINES) && ((livox_msg_in->points[i].tag & 0x30) == 0x10 || (livox_msg_in->points[i].tag & 0x30) == 0x00) && livox_msg_in->points[i].offset_time + time_begin > last_t_ns) {
                 valid_point_num++;
@@ -488,7 +575,7 @@ private:
                     pt.x = livox_msg_in->points[i].x;
                     pt.y = livox_msg_in->points[i].y;
                     pt.z = livox_msg_in->points[i].z;
-                    pt.intensity = float (livox_msg_in->points[i].offset_time) / float (1e6); 
+                    pt.intensity = float (livox_msg_in->points[i].offset_time) / float (1e6);
                     pt.curvature = livox_msg_in->points[i].reflectivity;
                     if (pt.intensity >= 0 && ((abs(pt.x - pt_pre.x) > 1e-7) || (abs(pt.y - pt_pre.y) > 1e-7) ||
                                             (abs(pt.z - pt_pre.z) > 1e-7))
@@ -507,22 +594,22 @@ private:
         lidar_buffs.t_buff.push_back(time_begin);
         lidar_buffs.mtx_pc.unlock();
         last_t_ns = time_begin + max_ofs_ns;
-     }        
+     }
 
-    void hesaiLidarCallback(const sensor_msgs::msg::PointCloud2::SharedPtr hesai_msg_in)
-	{
+    void hesaiLidarCallback(const MsgPointCloud2ConstPtr hesai_msg_in)
+        {
         std::string name = "Hesai";
-        const LidarConfig& lidar = lidars.at(name);    
-        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());    
+        const LidarConfig& lidar = lidars.at(name);
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());
         pcl::PointCloud<hesai_ros::Point>::Ptr pc_last_hesai(new pcl::PointCloud<hesai_ros::Point>());
         pcl::fromROSMsg(*hesai_msg_in, *pc_last_hesai);
         size_t plsize = pc_last_hesai->size();
         if (plsize == 0) return;
         pc_last->reserve(plsize);
-        rclcpp::Time timestamp_begin = rclcpp::Time(hesai_msg_in->header.stamp);
-        int64_t time_begin = timestamp_begin.nanoseconds();
+        RosTime timestamp_begin = RosTimeFromNs(hesai_msg_in->header.stamp);
+        int64_t time_begin = toRosTimeNs(timestamp_begin);
         static int64_t last_t_ns = time_begin;
-        int64_t max_ofs_ns = 0;        
+        int64_t max_ofs_ns = 0;
         pcl::PointXYZINormal pt;
         float blind = lidar.blind;
         for (unsigned int i = 0; i < plsize; ++i) {
@@ -532,9 +619,12 @@ private:
                 pt.z = pc_last_hesai->points[i].z;
                 double timestamp_s;
                 double timestamp_ns = std::modf(pc_last_hesai->points[i].timestamp, &timestamp_s);
-                rclcpp::Time timestamp_ros(static_cast<int32_t>(timestamp_s), static_cast<int32_t>(timestamp_ns * 1.0e9),
-                    rcl_clock_type_t::RCL_ROS_TIME);
-                pt.intensity = (timestamp_ros - timestamp_begin).seconds() * 1.0e3; 
+                RosTime timestamp_ros(static_cast<int32_t>(timestamp_s), static_cast<int32_t>(timestamp_ns * 1.0e9)
+                      #ifdef USE_ROS_2
+                                      ,rcl_clock_type_t::RCL_ROS_TIME
+                      #endif
+                                      );
+                pt.intensity = toRosTimeSec(timestamp_ros - timestamp_begin) * 1.0e3;
                 pt.curvature = pc_last_hesai->points[i].intensity;
                 if (pt.intensity >= 0 && pt.x*pt.x+pt.y*pt.y+pt.z*pt.z > (blind * blind) && CommonUtils::ms2ns(pt.intensity) + time_begin > last_t_ns) {
                     int64_t ofs = CommonUtils::ms2ns(pt.intensity);
@@ -547,24 +637,24 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();        
+        lidar_buffs.mtx_pc.unlock();
         last_t_ns = time_begin + max_ofs_ns;
-	}     
+        }
 
-    void livoxMid360BoxiCallback(const sensor_msgs::msg::PointCloud2::SharedPtr livox_msg_in)
-	{
+    void livoxMid360BoxiCallback(const MsgPointCloud2ConstPtr livox_msg_in)
+    {
         std::string name = "Mid360Boxi";
-        const LidarConfig& lidar = lidars.at(name);   
-        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());     
+        const LidarConfig& lidar = lidars.at(name);
+        pcl::PointCloud<pcl::PointXYZINormal>::Ptr pc_last(new pcl::PointCloud<pcl::PointXYZINormal>());
         pcl::PointCloud<livox_mid360_boxi::Point>::Ptr pc_last_livox(new pcl::PointCloud<livox_mid360_boxi::Point>());
         pcl::fromROSMsg(*livox_msg_in, *pc_last_livox);
         size_t plsize = pc_last_livox->size();
         if (plsize == 0) return;
         pc_last->reserve(plsize);
-        rclcpp::Time timestamp_begin = rclcpp::Time(livox_msg_in->header.stamp);
-        int64_t time_begin = timestamp_begin.nanoseconds();
-        static int64_t last_t_ns = time_begin;   
-        int64_t max_ofs_ns = 0;         
+        RosTime timestamp_begin = RosTimeFromNs(livox_msg_in->header.stamp);
+        int64_t time_begin = toRosTimeNs(timestamp_begin);
+        static int64_t last_t_ns = time_begin;
+        int64_t max_ofs_ns = 0;
         pcl::PointXYZINormal pt;
         float blind = lidar.blind;
         for (unsigned int i = 0; i < plsize; ++i) {
@@ -572,9 +662,12 @@ private:
                 pt.x = pc_last_livox->points[i].x;
                 pt.y = pc_last_livox->points[i].y;
                 pt.z = pc_last_livox->points[i].z;
-                rclcpp::Time timestamp_ros(static_cast<int64_t>(pc_last_livox->points[i].timestamp),
-                    rcl_clock_type_t::RCL_ROS_TIME);
-                pt.intensity = (timestamp_ros - timestamp_begin).seconds() * 1.0e3;
+                RosTime timestamp_ros(static_cast<int64_t>(pc_last_livox->points[i].timestamp)
+                      #ifdef USE_ROS_2
+                                      , rcl_clock_type_t::RCL_ROS_TIME
+                      #endif
+                                      );
+                pt.intensity = toRosTimeSec(timestamp_ros - timestamp_begin) * 1.0e3;
                 pt.curvature = pc_last_livox->points[i].intensity;
                 if (pt.intensity >= 0 && pt.x*pt.x+pt.y*pt.y+pt.z*pt.z > (blind * blind) && CommonUtils::ms2ns(pt.intensity) + time_begin > last_t_ns) {
                     int64_t ofs = CommonUtils::ms2ns(pt.intensity);
@@ -587,11 +680,11 @@ private:
         lidar_buffs.mtx_pc.lock();
         lidar_buffs.pc_buff.push_back(pc_last->points);
         lidar_buffs.t_buff.push_back(time_begin);
-        lidar_buffs.mtx_pc.unlock();     
-        last_t_ns = time_begin + max_ofs_ns;   
-	}      
+        lidar_buffs.mtx_pc.unlock();
+        last_t_ns = time_begin + max_ofs_ns;
+    }
 
-    void publishFrameWorld() 
+    void publishFrameWorld()
     {
         int size = pc_world.points.size();
         pcl::PointCloud<pcl::PointXYZI>::Ptr laserCloudWorld(new pcl::PointCloud<pcl::PointXYZI>(size, 1));
@@ -599,20 +692,36 @@ private:
             laserCloudWorld->points[i].x = pc_world.points[i].x;
             laserCloudWorld->points[i].y = pc_world.points[i].y;
             laserCloudWorld->points[i].z = pc_world.points[i].z;
-            laserCloudWorld->points[i].intensity = pc_world.points[i].curvature; 
+            laserCloudWorld->points[i].intensity = pc_world.points[i].curvature;
         }
-        sensor_msgs::msg::PointCloud2 laserCloudmsg;
+        MsgPointCloud2 laserCloudmsg;
         pcl::toROSMsg(*laserCloudWorld, laserCloudmsg);
-        laserCloudmsg.header.stamp = rclcpp::Time(spline->maxTimeNs());
+        laserCloudmsg.header.stamp = RosTimeFromNs(spline->maxTimeNs());
         laserCloudmsg.header.frame_id = odom_id;
         pub_cur_scan->publish(laserCloudmsg);
-    }   
+
+
+        {
+            const int64_t t_ns = spline->maxTimeNs();
+            Eigen::Vector3d pos = spline->itpPosition(t_ns);
+            Eigen::Quaterniond q;
+            spline->itpQuaternion(t_ns, &q);
+            // write to file:
+            if ( ! posesFile ) posesFile = std::make_shared<std::ofstream>("./resple_after_map_poses.txt");
+            if( posesFile && posesFile->is_open() )
+            {
+                 (*posesFile) << (t_ns) << " " << pos.x() << " " << pos.y() << " " << pos.z()
+                              << " " << q.x() << " " << q.y() << " " << q.z() << " " << q.w() << std::endl;
+            }
+        }
+
+    }
 
     bool initialization()
     {
         if (if_init_filter && if_init_map) {
             return true;
-        } 
+        }
         for (const auto& [lidar_name, lidar_data] : lidars_data) {
             if (lidar_data.pt_buff.empty()) {
                 return false;
@@ -621,9 +730,9 @@ private:
         int64_t start_t_ns = std::numeric_limits<int64_t>::max();
         for (const auto& [lidar_name, lidar_data] : lidars_data) {
             start_t_ns = std::min(start_t_ns, std::max(lidar_data.pt_buff.front().time_ns, int64_t(0)));
-        }        
+        }
         if (!if_init_filter) {
-            Eigen::Quaterniond q_WI = Eigen::Quaterniond::Identity();   
+            Eigen::Quaterniond q_WI = Eigen::Quaterniond::Identity();
             if (!if_lidar_only) {
                 Eigen::Vector3d gravity_sum(0, 0, 0);
                 m_buff.lock();
@@ -634,7 +743,7 @@ private:
                 }
                 while (!imu_buff.empty() && imu_buff.front().time_ns < start_t_ns) {
                     imu_buff.pop_front();
-                }                    
+                }
                 m_buff.unlock();
                 gravity_sum /= n_imu;
                 Eigen::Vector3d gravity_ave = gravity_sum.normalized() * 9.81;
@@ -644,19 +753,19 @@ private:
                 Eigen::Quaterniond q0(R0);
                 q_WI = Quater::positify(q0);
                 gravity = q_WI * gravity_ave;
-            } 
+            }
             initFilter(start_t_ns, Eigen::Vector3d(0, 0, 0), q_WI);
-            if_init_filter = true;            
-            std_msgs::msg::Int64 start_time;
+            if_init_filter = true;
+            MsgInt64 start_time;
             start_time.data = start_t_ns;
-            pub_start_time->publish(start_time);    
+            pub_start_time->publish(start_time);
         }
         if (!if_init_map) {
             if(ikdtree.Root_Node == nullptr) {
                 ikdtree.set_downsample_param(ds_lm_voxel);
             }
             if (if_lidar_only) {
-                estimator_lo.propRCP(start_t_ns);  
+                estimator_lo.propRCP(start_t_ns);
             } else {
                 estimator_lio.propRCP(start_t_ns);
             }
@@ -669,12 +778,12 @@ private:
                         break;
                     }
                 }
-            }            
+            }
             if(feats_down_size < 100) {
                 return false;
-            }            
+            }
             pc_world.clear();
-            pc_world.resize(feats_down_size); 
+            pc_world.resize(feats_down_size);
             int world_i = 0;
             for (const auto& [lidar_name, lidar_data] : lidars_data) {
                 for (size_t i = 0; i < lidar_data.pt_buff.size(); i++) {
@@ -691,19 +800,19 @@ private:
                 while (!lidar_data.pt_buff.empty() && lidar_data.pt_buff.front().time_ns < start_t_ns + 1e8) {
                     lidar_data.pt_buff.pop_front();
                 }
-            }            
-            ikdtree.Build(pc_world.points); 
+            }
+            ikdtree.Build(pc_world.points);
             pc_world.clear();
             if_init_map = true;
-        }       
-        return false; 
+        }
+        return false;
     }
 
     bool collectMeasurements()
     {
-        rclcpp::Rate rate(20);
+        RosRate rate(20);
         int64_t pt_min_time = std::numeric_limits<int64_t>::max();
-        int64_t pt_max_time = std::numeric_limits<int64_t>::max();            
+        int64_t pt_max_time = std::numeric_limits<int64_t>::max();
         for (const auto& [lidar_name, lidar_data] : lidars_data) {
             if (lidar_data.pt_buff.empty()) {
                 rate.sleep();
@@ -711,24 +820,24 @@ private:
             }
             pt_min_time = std::min(pt_min_time, lidar_data.pt_buff.front().time_ns);
             pt_max_time = std::min(pt_max_time, lidar_data.pt_buff.back().time_ns);
-        }            
+        }
         if (pt_max_time <= spline->maxTimeNs() + dt_ns) {
             rate.sleep();
             return false;
-        }      
+        }
         if (!if_lidar_only && (imu_buff.empty() || imu_buff.back().time_ns <= spline->maxTimeNs())) {
             rate.sleep();
             return false;
-        }                   
+        }
         int64_t max_time_ns = std::min(spline->maxTimeNs(), pt_min_time + dt_ns);
         if (pt_min_time > max_time_ns) {
             if (if_lidar_only) {
                 estimator_lo.propRCP(pt_min_time);
             } else {
                 estimator_lio.propRCP(pt_min_time);
-            }                
+            }
             max_time_ns = spline->maxTimeNs();
-        }     
+        }
         if (spline->numKnots() > 4) {
             max_time_ns = spline->maxTimeNs();
         }
@@ -742,18 +851,18 @@ private:
                 lidar_data.pt_buff.pop_front();
                 cnt++;
             }
-        }                    
+        }
         if (!if_lidar_only) {
             while (!imu_buff.empty() && imu_buff.front().time_ns < spline->minTimeNs()) {
                 imu_buff.pop_front();
-            }                
+            }
             while (!imu_buff.empty() && imu_buff.front().time_ns <= max_time_ns) {
                 imu_meas.emplace_back(imu_buff.front());
                 imu_buff.pop_front();
-            } 
-        } 
+            }
+        }
         return true;
- 
+
     }
 
     Eigen::Vector3d getPositionLiDAR(int64_t t_ns, const Eigen::Vector3d& t_bl)
@@ -768,7 +877,7 @@ private:
         spline->itpQuaternion(t_ns, &orient_interp);
         Eigen::Vector3d t = orient_interp * t_bl + t_interp;
         return t;
-    }       
+    }
 
     void lasermapFovSegment()
     {
@@ -782,11 +891,11 @@ private:
             Eigen::Vector3d pos_lidar = getPositionLiDAR(spline->maxTimeNs(), lidar.t_bl);
             pos_lidar_min = pos_lidar_min.array().min(pos_lidar.array()).matrix();
             pos_lidar_max = pos_lidar_max.array().max(pos_lidar.array()).matrix();
-        }        
+        }
         if (!Localmap_Initialized){
             for (int i = 0; i < 3; i++){
                 LocalMap_Points.vertex_min[i] = pos_lidar_min(i) - cube_len / 2.0;
-                LocalMap_Points.vertex_max[i] = pos_lidar_max(i) + cube_len / 2.0;                
+                LocalMap_Points.vertex_max[i] = pos_lidar_max(i) + cube_len / 2.0;
             }
             Localmap_Initialized = true;
             return;
@@ -795,7 +904,7 @@ private:
         bool need_move = false;
         for (int i = 0; i < 3; i++){
             dist_to_map_edge[i][0] = fabs(pos_lidar_min(i) - LocalMap_Points.vertex_min[i]);
-            dist_to_map_edge[i][1] = fabs(pos_lidar_max(i) - LocalMap_Points.vertex_max[i]);            
+            dist_to_map_edge[i][1] = fabs(pos_lidar_max(i) - LocalMap_Points.vertex_max[i]);
             if (dist_to_map_edge[i][0] <= MOV_THRESHOLD * det_range || dist_to_map_edge[i][1] <= MOV_THRESHOLD * det_range) need_move = true;
         }
         if (!need_move) return;
@@ -821,7 +930,7 @@ private:
         if(cub_needrm.size() > 0) {
             ikdtree.Delete_Point_Boxes(cub_needrm);
         }
-    }    
+    }
 
     void mapIncremental()
     {
@@ -830,12 +939,12 @@ private:
         int feats_down_size = pc_world.points.size();
         PointToAdd.reserve(feats_down_size);
         PointNoNeedDownsample.reserve(feats_down_size);
-        for(int i = 0; i < feats_down_size; i++) {     
-            const pcl::PointXYZINormal& point = pc_world.points[i];       
+        for(int i = 0; i < feats_down_size; i++) {
+            const pcl::PointXYZINormal& point = pc_world.points[i];
             if (!accum_nearest_points[i].empty()) {
                 const Eigen::aligned_vector<pcl::PointXYZINormal> &points_near = accum_nearest_points[i];
                 bool need_add = true;
-                pcl::PointXYZINormal downsample_result, mid_point; 
+                pcl::PointXYZINormal downsample_result, mid_point;
                 
                 mid_point.x = floor(point.x/ds_lm_voxel)*ds_lm_voxel + 0.5 * ds_lm_voxel;
                 mid_point.y = floor(point.y/ds_lm_voxel)*ds_lm_voxel + 0.5 * ds_lm_voxel;
@@ -858,11 +967,11 @@ private:
         ikdtree.Add_Points(PointToAdd, true);
         ikdtree.Add_Points(PointNoNeedDownsample, false);
     }
-
 };
 
 int main(int argc, char *argv[])
 {
+#ifdef USE_ROS_2
     rclcpp::init(argc, argv);
     auto nh = rclcpp::Node::make_shared("RESPLE");
     RESPLE resple(nh);
@@ -875,4 +984,19 @@ int main(int argc, char *argv[])
     }
     opt.join();
     rclcpp::shutdown();
+#else
+    ros::init(argc, argv, "RESPLE");
+    auto pnh = ros::NodeHandle();//::make_shared("RESPLE");
+    auto nh = & pnh;
+    RESPLE resple(nh);
+    ROS_INFO_STREAM("RESPLE starts!");
+    ros::Rate rate(200);
+    std::thread opt{&RESPLE::processData, &resple};
+    while (ros::ok()) {
+        ros::spinOnce();
+        rate.sleep();
+    }
+    opt.join();
+    ros::shutdown();
+#endif
 }

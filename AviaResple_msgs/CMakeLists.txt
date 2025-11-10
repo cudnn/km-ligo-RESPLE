@@ -15,6 +15,20 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
+if(DEFINED ENV{ROS_VERSION} AND "$ENV{ROS_VERSION}" STREQUAL "1")
+set(ROS_VERSION 1)
+find_package(catkin REQUIRED COMPONENTS roscpp std_msgs message_generation )
+
+add_message_files(DIRECTORY msg FILES CustomPoint.msg)
+add_message_files(DIRECTORY msg FILES CustomMsg.msg)
+
+generate_messages(DEPENDENCIES std_msgs )
+catkin_package(CATKIN_DEPENDS message_runtime std_msgs)
+
+elseif(DEFINED ENV{ROS_VERSION} AND "$ENV{ROS_VERSION}" STREQUAL "2")
+set(ROS_VERSION 2)
+
+
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -39,3 +53,5 @@ if(BUILD_TESTING)
 endif()
 
 ament_package()
+
+endif()

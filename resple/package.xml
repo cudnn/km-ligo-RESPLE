@@ -11,9 +11,9 @@
   <maintainer email="ziyu.cao@liu.se">Ziyu Cao</maintainer>
   <maintainer email="kailai.li@rug.nl">Kailai Li</maintainer>
 
-  <buildtool_depend>ament_cmake</buildtool_depend>
-  <build_depend>builtin_interfaces</build_depend>
-  <depend>rclcpp</depend>
+  <buildtool_depend condition="$ROS_VERSION == 2">ament_cmake</buildtool_depend>
+  <build_depend condition="$ROS_VERSION == 2">builtin_interfaces</build_depend>
+  <depend condition="$ROS_VERSION == 2">rclcpp</depend>
   <depend>yaml-cpp</depend>
   <depend>std_msgs</depend>
   <depend>nav_msgs</depend>
@@ -25,10 +25,16 @@
   <depend>livox_interfaces</depend>
   <depend>estimate_msgs</depend>
 
-  <test_depend>ament_lint_common</test_depend>
-  <test_depend>ament_lint_auto</test_depend>  
-  <exec_depend>builtin_interfaces</exec_depend>  
+  <buildtool_depend condition="$ROS_VERSION == 1">catkin</buildtool_depend>
+  <depend condition="$ROS_VERSION == 1">cmake_modules</depend>
+  <depend condition="$ROS_VERSION == 1">roscpp</depend>
+  <depend condition="$ROS_VERSION == 1">nav_msgs</depend>
+
+  <test_depend condition="$ROS_VERSION == 2">ament_lint_common</test_depend>
+  <test_depend condition="$ROS_VERSION == 2">ament_lint_auto</test_depend>  
+  <exec_depend condition="$ROS_VERSION == 2">builtin_interfaces</exec_depend>  
   <export>
-    <build_type>ament_cmake</build_type>
+    <build_type condition="$ROS_VERSION == 1">catkin</build_type>
+    <build_type condition="$ROS_VERSION == 2">ament_cmake</build_type>
   </export>  
 </package>
